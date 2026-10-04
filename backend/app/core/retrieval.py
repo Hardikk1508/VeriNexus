@@ -18,16 +18,37 @@ _model = None
 _model_lock = threading.Lock()
 
 
+class _OnnxEmbedder:
+    """all-MiniLM-L6-v2 via Chroma's bundled ONNX build — same vectors as
+    sentence-transformers, without importing torch. torch alone pushed the
+    process past Render's 512MB free-tier limit, which killed the server
+    mid-"research" and surfaced in the UI as a bare "Stream failed".
+    """
+
+    def __init__(self):
+        from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+
+        self._fn = ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])
+
+    def encode(self, texts: List[str], **_):
+        import numpy as np
+
+        # Small batches bound peak activation memory; the output is already
+        # L2-normalised, matching normalize_embeddings=True.
+        out = []
+        for i in range(0, len(texts), 8):
+            out.extend(self._fn._forward(texts[i : i + 8], batch_size=8))
+        return np.asarray(out, dtype=np.float32)
+
+
 def embedder():
     """Lazy singleton — the model is ~90 MB and must not load per request."""
     global _model
     if _model is None:
         with _model_lock:
             if _model is None:
-                from sentence_transformers import SentenceTransformer
-
-                log.info("loading embedding model %s", settings.EMBED_MODEL)
-                _model = SentenceTransformer(settings.EMBED_MODEL)
+                log.info("loading embedding model %s (onnx)", settings.EMBED_MODEL)
+                _model = _OnnxEmbedder()
     return _model
 
 

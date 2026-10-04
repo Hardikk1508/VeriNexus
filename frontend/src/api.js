@@ -65,8 +65,11 @@ export async function streamResearch(query, { sessionId = "", onStage, onDone, o
     es.close();
   });
 
+  // Fires both for the backend's own "error" event (which carries a message)
+  // and for a dropped connection (no data) — pass along whichever we got.
   es.addEventListener("error", (e) => {
-    onError?.(e);
+    const message = e.data ? parse(e).message : "";
+    onError?.(message || "");
     es.close();
   });
 

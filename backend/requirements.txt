@@ -10,13 +10,13 @@ langgraph>=0.2.40
 groq>=0.11.0
 
 # ---- retrieval ----
+# Embeddings run through chromadb's bundled ONNX MiniLM (onnxruntime), not
+# sentence-transformers — no torch in the deployed image.
 chromadb>=0.5.20
-sentence-transformers>=3.3.0
 rank-bm25>=0.2.2
 
-# ---- verification (only needed when NLI_BACKEND=local) ----
-transformers>=4.46.0
-torch>=2.4.0
+# ---- verification ----
+# NLI_BACKEND=local needs torch + transformers: pip install -r requirements-local-nli.txt
 
 # ---- documents & web ----
 PyMuPDF>=1.24.0

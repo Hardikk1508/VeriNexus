@@ -482,8 +482,12 @@ export default function App() {
         setResult(r);
         setRunning(false);
       },
-      onError: () => {
-        setError("Stream failed. Check that the backend is running and GROQ_API_KEY is set.");
+      onError: (message) => {
+        setError(
+          message
+            ? `Research failed: ${message}`
+            : "Lost connection to the server mid-run. It may be restarting — wait a moment and try again."
+        );
         setRunning(false);
       },
     });

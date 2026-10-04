@@ -1,0 +1,5 @@
+# Only needed for NLI_BACKEND=local (in-process DeBERTa). Kept out of
+# requirements.txt because torch alone exceeds Render's 512MB free tier.
+-r requirements.txt
+transformers>=4.46.0
+torch>=2.4.0

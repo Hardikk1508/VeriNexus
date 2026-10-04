@@ -29,7 +29,10 @@ class LLMError(RuntimeError):
     pass
 
 
-_RETRYABLE = ("rate", "429", "500", "502", "503", "504", "timeout", "overload", "connection")
+_RETRYABLE = (
+    "rate", "429", "500", "502", "503", "504", "timeout", "overload", "connection",
+    "empty completion", "json_validate_failed",
+)
 
 
 def chat(
@@ -54,9 +57,22 @@ def chat(
         }
         if json_mode:
             kwargs["response_format"] = {"type": "json_object"}
+        if "gpt-oss" in use_model:
+            # Reasoning models spend hidden reasoning tokens out of max_tokens.
+            # At default effort they exhaust the budget and return empty content,
+            # which Groq reports as json_validate_failed (failed_generation: '')
+            # and which otherwise surfaces as a blank final answer.
+            kwargs["reasoning_effort"] = "low"
+            kwargs["include_reasoning"] = False
+            kwargs["max_tokens"] = max_tokens + 2048
         try:
             resp = client().chat.completions.create(**kwargs)
-            return (resp.choices[0].message.content or "").strip()
+            text = (resp.choices[0].message.content or "").strip()
+            if not text:
+                raise LLMError(
+                    f"empty completion (finish_reason={resp.choices[0].finish_reason})"
+                )
+            return text
         except Exception as exc:  # noqa: BLE001
             last_err = exc
             msg = str(exc).lower()
