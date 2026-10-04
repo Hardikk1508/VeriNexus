@@ -8,6 +8,7 @@ original question. Bounded by MAX_REPAIR_ROUNDS so termination is guaranteed.
 """
 
 import logging
+import re
 import time
 import uuid
 from typing import Any, Dict, List, Optional, TypedDict
@@ -70,6 +71,21 @@ def _audit(state: GraphState, step: str, label: str, t0: float, detail: Dict[str
     )
 
 
+_DOC_REF_RE = re.compile(
+    r"\b(this|that|the|attached|uploaded|my)\s+"
+    r"(study|paper|document|article|pdf|report|file|manuscript)\b",
+    re.I,
+)
+
+
+def document_scoped(state: GraphState) -> bool:
+    """True when the user attached a document and asks about *it* ("according to
+    this study..."). Web research is skipped for these: similar papers found online
+    report different values, and the draft ends up citing them as "the study".
+    """
+    return bool(state.get("uploads")) and bool(_DOC_REF_RE.search(state.get("query", "")))
+
+
 # ------------------------------------------------------------------ nodes
 
 
@@ -101,7 +117,8 @@ def node_research(state: GraphState) -> GraphState:
     if state.get("uploads"):
         up_sources, up_chunks = researcher.load_uploads(store, state["uploads"])
 
-    queries = planner.all_search_queries(state["plan"])
+    scoped = document_scoped(state)
+    queries = [] if scoped else planner.all_search_queries(state["plan"])
     web_sources, web_chunks = researcher.research(
         store, queries, deep=state["plan"].get("contested", False)
     )
@@ -113,6 +130,7 @@ def node_research(state: GraphState) -> GraphState:
         state, "research", "Research Agent", t0,
         {
             "queries": queries,
+            "document_scoped": scoped,
             "new_sources": len(up_sources) + len(web_sources),
             "chunks_added": up_chunks + web_chunks,
             "pool_size": store.size,
@@ -256,7 +274,8 @@ def node_finalise(state: GraphState) -> GraphState:
 def route_after_verify(state: GraphState) -> str:
     weak = failing_claims(state.get("claims", []))
     limit = state.get("max_rounds", settings.MAX_REPAIR_ROUNDS)
-    if weak and state.get("repair_round", 0) < limit:
+    # Repair means more web research, which a document-scoped run deliberately avoids.
+    if weak and state.get("repair_round", 0) < limit and not document_scoped(state):
         return "repair"
     return "finalise"
 

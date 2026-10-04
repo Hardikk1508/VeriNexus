@@ -172,22 +172,52 @@ class EvidenceStore:
         fused = rrf_fuse([dense, sparse], k=settings.RRF_K)
         return [self._chunks[cid] for cid, _ in fused[:k] if cid in self._chunks]
 
+    def _search_uploads(self, query: str, k: int) -> List[Chunk]:
+        """Hybrid search restricted to uploaded documents."""
+        up_idx = [i for i, cid in enumerate(self._order) if self._chunks[cid].kind == "upload"]
+        if not up_idx or k <= 0:
+            return []
+        vec = embedder().encode([query], normalize_embeddings=True, show_progress_bar=False)[0]
+        res = self._col.query(
+            query_embeddings=[vec.tolist()],
+            n_results=min(40, len(up_idx)),
+            where={"kind": "upload"},
+        )
+        dense = list(res.get("ids", [[]])[0])
+        self._ensure_bm25()
+        scores = self._bm25.get_scores(_tokenize(query)) if self._bm25 is not None else []
+        sparse = [
+            self._order[i]
+            for i in sorted(up_idx, key=lambda i: scores[i], reverse=True)[:40]
+            if scores[i] > 0
+        ]
+        fused = rrf_fuse([dense, sparse], k=settings.RRF_K)
+        return [self._chunks[cid] for cid, _ in fused[:k]]
+
     def search_diverse(self, query: str, k: int = 5, per_domain: int = 2) -> List[Chunk]:
         """Hybrid search with a per-domain cap.
 
         Without this cap one verbose source floods every claim's evidence set and the
         agreement signal collapses to a constant.
+
+        Uploaded documents get special treatment: the user attached them because the
+        question is about them. Over half of the k slots are reserved for their best
+        passages, and they are exempt from the cap — otherwise a pool of similar web
+        studies outranks the attached paper and its results never reach the draft.
         """
+        out: List[Chunk] = self._search_uploads(query, k // 2 + 1)
+        taken = {c.chunk_id for c in out}
         candidates = self.search(query, k=k * 4, pool=40)
         seen: Dict[str, int] = {}
-        out: List[Chunk] = []
         for c in candidates:
-            if seen.get(c.domain, 0) >= per_domain:
+            if len(out) >= k:
+                break
+            if c.chunk_id in taken:
+                continue
+            if c.kind != "upload" and seen.get(c.domain, 0) >= per_domain:
                 continue
             seen[c.domain] = seen.get(c.domain, 0) + 1
             out.append(c)
-            if len(out) >= k:
-                break
         return out
 
     # ------------------------------------------------------------ info

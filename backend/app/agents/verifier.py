@@ -114,7 +114,8 @@ def _nli_local(claim: str, chunks: List[Chunk]) -> Dict[str, Dict[str, float]]:
 def _nli_llm(claim: str, chunks: List[Chunk]) -> Dict[str, Dict[str, float]]:
     blocks = []
     for i, c in enumerate(chunks, start=1):
-        body = c.text if len(c.text) < 1400 else c.text[:1400] + "..."
+        # Keep whole chunks (~1400-1750 chars) — see responder.format_evidence.
+        body = c.text if len(c.text) < 2000 else c.text[:2000] + "..."
         blocks.append(f"[E{i}] (source: {c.domain})\n{body}")
     evidence_txt = "\n\n".join(blocks)
 
