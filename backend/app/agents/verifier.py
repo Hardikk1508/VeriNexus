@@ -314,18 +314,7 @@ def warm_up() -> None:
 # ------------------------------------------------------------------ public
 
 
-def verify_claim(
-    claim: Claim, store: EvidenceStore, k: Optional[int] = None, model: Optional[str] = None
-) -> Claim:
-    """Retrieve evidence for one claim, run NLI, and compute its CEVS score."""
-    k = k or settings.EVIDENCE_PER_CLAIM
-    chunks = store.search_diverse(claim.text, k=k, per_domain=2)
-
-    if not chunks:
-        claim.verdicts = []
-        return score_claim(claim)
-
-    probs = _nli(claim.text, chunks, model)
+def _verdicts(chunks: List[Chunk], probs: Dict[str, Dict]) -> List[EvidenceVerdict]:
     from app.core.scoring import source_authority
 
     verdicts = []
@@ -347,20 +336,164 @@ def verify_claim(
                 rationale=str(p.get("_reason", "")),
             )
         )
+    return verdicts
 
-    claim.verdicts = verdicts
+
+def verify_claim(
+    claim: Claim, store: EvidenceStore, k: Optional[int] = None, model: Optional[str] = None
+) -> Claim:
+    """Retrieve evidence for one claim, run NLI, and compute its CEVS score."""
+    k = k or settings.EVIDENCE_PER_CLAIM
+    chunks = store.search_diverse(claim.text, k=k, per_domain=2)
+
+    if not chunks:
+        claim.verdicts = []
+        return score_claim(claim)
+
+    claim.verdicts = _verdicts(chunks, _nli(claim.text, chunks, model))
     return score_claim(claim)
 
 
+# ------------------------------------------------------------------ batched LLM judge
+
+BATCH_SYSTEM = SYSTEM.replace(
+    """JSON schema:
+{"judgements": [
+  {"evidence_id": "E1", "label": "entail", "confidence": 0.86, "reason": "max 15 words"}
+]}""",
+    """You get several claims. Each claim lists the evidence ids to judge it against;
+judge every listed id for every claim, and only those.
+
+JSON schema:
+{"results": [
+  {"claim_id": "c1", "judgements": [
+    {"evidence_id": "E1", "label": "entail", "confidence": 0.86, "reason": "max 10 words"}
+  ]}
+]}""",
+)
+
+BATCH_USER = """EVIDENCE:
+{evidence}
+
+CLAIMS:
+{claims}
+
+Return the JSON."""
+
+_BATCH_CHARS = 9000  # evidence text per judge call (~2.5k tokens), under Groq's 8k tokens/min
+
+
+def _judge_batch(items: List[tuple], model: Optional[str]) -> None:
+    """items: [(claim, chunks, focus, chunk_sim)]. One judge call for all of them;
+    evidence windows shared between claims are sent once."""
+    ev_ids: Dict[str, str] = {}
+    ev_lines: List[str] = []
+    claim_lines: List[str] = []
+    wanted: Dict[str, Dict[str, str]] = {}  # claim_id -> {evidence id: chunk_id}
+    for claim, chunks, focus, _ in items:
+        ids = {}
+        for c in chunks:
+            text = _focus_text(c, focus[c.chunk_id])
+            key = f"{c.domain}|{text}"
+            if key not in ev_ids:
+                ev_ids[key] = f"E{len(ev_ids) + 1}"
+                ev_lines.append(f"[{ev_ids[key]}] (source: {c.domain}) {text}")
+            ids[ev_ids[key]] = c.chunk_id
+        wanted[claim.claim_id] = ids
+        claim_lines.append(f"[{claim.claim_id}] {claim.text}\n  judge against: {', '.join(ids)}")
+
+    try:
+        out = chat_json(
+            [
+                {"role": "system", "content": BATCH_SYSTEM},
+                {
+                    "role": "user",
+                    "content": BATCH_USER.format(
+                        evidence="\n".join(ev_lines), claims="\n".join(claim_lines)
+                    ),
+                },
+            ],
+            model=model,
+            temperature=0.0,
+            max_tokens=300 + 220 * len(items),
+        )
+        results = {str(r.get("claim_id")): r.get("judgements", []) for r in out.get("results", [])}
+        failed = None
+    except LLMError as exc:
+        log.warning("batched NLI call failed for %s claims: %s", len(items), exc)
+        results, failed = {}, "NOT CHECKED: no judge model available (Groq rate limit)"
+
+    for claim, chunks, focus, chunk_sim in items:
+        by_chunk: Dict[str, Dict] = {}
+        for j in results.get(claim.claim_id, []):
+            cid = wanted[claim.claim_id].get(str(j.get("evidence_id", "")).upper().strip("[]"))
+            if cid:
+                by_chunk[cid] = j
+        probs: Dict[str, Dict] = {}
+        for c in chunks:
+            best = focus[c.chunk_id][0][0] if focus[c.chunk_id] else c.text
+            j = by_chunk.get(c.chunk_id)
+            if not j:
+                probs[c.chunk_id] = {"entail": 0.0, "neutral": 1.0, "contradict": 0.0,
+                                     "_best": best, "_reason": failed or ""}
+                continue
+            label = str(j.get("label", "neutral")).lower()
+            try:
+                conf = max(0.0, min(1.0, float(j.get("confidence", 0.5))))
+            except (TypeError, ValueError):
+                conf = 0.5
+            rest = (1.0 - conf) / 2.0
+            if label.startswith("entail"):
+                p = {"entail": conf, "neutral": rest, "contradict": rest}
+            elif label.startswith("contradic"):
+                p = {"entail": rest, "neutral": rest, "contradict": conf}
+            else:
+                p = {"entail": rest, "neutral": conf, "contradict": rest}
+            p["_reason"] = (j.get("reason") or "")[:160]
+            p["_best"] = best
+            probs[c.chunk_id] = p
+        _guard(claim.text, chunks, probs, chunk_sim)
+        claim.verdicts = _verdicts(chunks, probs)
+        score_claim(claim)
+
+
 def verify_all(claims: List[Claim], store: EvidenceStore) -> List[Claim]:
-    """Claims are independent; each is mostly a network wait on the judge."""
+    """Verify every claim.
+
+    LLM judge: all claims go in as few calls as fit (~9k chars of evidence each),
+    sharing evidence windows between claims. One call per claim cost ~1.6k tokens
+    each, ~13k per question, which exhausted Groq's free daily budget in a few
+    runs and queued on its 8k tokens/minute limit.
+    """
+    if settings.NLI_BACKEND == "local":
+        return [verify_claim(c, store) for c in claims]
+
+    k = settings.EVIDENCE_PER_CLAIM
+    prepared = []
+    for claim in claims:
+        chunks = store.search_diverse(claim.text, k=k, per_domain=2)
+        if not chunks:
+            claim.verdicts = []
+            score_claim(claim)
+            continue
+        _, focus, chunk_sim = _focus(claim.text, chunks)
+        prepared.append((claim, chunks, focus, chunk_sim))
+
+    batches: List[List[tuple]] = [[]]
+    size = 0
+    for item in prepared:
+        chars = sum(len(_focus_text(c, item[2][c.chunk_id])) for c in item[1])
+        if batches[-1] and size + chars > _BATCH_CHARS:
+            batches.append([])
+            size = 0
+        batches[-1].append(item)
+        size += chars
+
     from concurrent.futures import ThreadPoolExecutor
 
-    # The local model gains nothing from threads competing for one CPU/GPU.
-    workers = 1 if settings.NLI_BACKEND == "local" else max(1, settings.VERIFY_WORKERS)
-    # Alternate judge models: Groq's per-minute token limit (8k) is per model, so
-    # two models judge twice as many claims a minute. chat() still falls back on 429.
+    # Batches alternate judge models: the per-minute token limit is per model.
     models = list(dict.fromkeys([settings.GROQ_MODEL, settings.GROQ_FAST_MODEL]))
-    jobs = [(c, models[i % len(models)]) for i, c in enumerate(claims)]
-    with ThreadPoolExecutor(max_workers=workers) as pool:
-        return list(pool.map(lambda job: verify_claim(job[0], store, model=job[1]), jobs))
+    jobs = [(b, models[i % len(models)]) for i, b in enumerate(batches) if b]
+    with ThreadPoolExecutor(max_workers=max(1, len(jobs))) as pool:
+        list(pool.map(lambda job: _judge_batch(*job), jobs))
+    return claims

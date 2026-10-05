@@ -177,6 +177,57 @@ def _stage_payload(node: str, update: Dict[str, Any]) -> Dict[str, Any]:
     return out
 
 
+# ------------------------------------------------------------------ result cache
+#
+# A completed run is stored by (question, attached file contents). Asking the
+# identical question again returns it instantly with no LLM calls — the Groq free
+# tier allows only a handful of full runs a day. Runs where any claim could not be
+# checked are never cached. Disable with RESULT_CACHE=false.
+
+_CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "data", "result_cache")
+
+
+def _cache_key(query: str, uploads: List[Dict[str, str]]) -> str:
+    import hashlib
+
+    h = hashlib.sha1(" ".join(query.lower().split()).encode())
+    for u in sorted(uploads, key=lambda u: u.get("name", "")):
+        try:
+            with open(u["path"], "rb") as fh:
+                h.update(hashlib.sha1(fh.read()).digest())
+        except OSError:
+            h.update(u.get("name", "").encode())
+    return h.hexdigest()
+
+
+def _cache_get(key: str):
+    if not settings.RESULT_CACHE:
+        return None
+    try:
+        with open(os.path.join(_CACHE_DIR, f"{key}.json")) as fh:
+            return json.load(fh)
+    except (OSError, ValueError):
+        return None
+
+
+def _cache_put(key: str, stages: List[Dict[str, Any]], payload: Dict[str, Any]) -> None:
+    if not settings.RESULT_CACHE or not payload.get("claims"):
+        return
+    for c in payload["claims"]:
+        for v in c.get("evidence", []):
+            if str(v.get("rationale", "")).startswith("NOT CHECKED"):
+                return
+    from datetime import datetime, timezone
+
+    try:
+        os.makedirs(_CACHE_DIR, exist_ok=True)
+        stored = dict(payload, cached_at=datetime.now(timezone.utc).isoformat())
+        with open(os.path.join(_CACHE_DIR, f"{key}.json"), "w") as fh:
+            json.dump({"stages": stages, "payload": stored}, fh, default=str)
+    except OSError:
+        log.warning("could not write result cache", exc_info=True)
+
+
 @app.get("/api/research/stream")
 async def research_stream(
     q: str, session_id: str = "", max_repair_rounds: int = -1, token: str = ""
@@ -195,21 +246,36 @@ async def research_stream(
         loop = asyncio.get_running_loop()
 
         def worker():
+            uploads = _SESSION_UPLOADS.get(sid, [])
+            key = _cache_key(q, uploads)
+            hit = _cache_get(key)
+            if hit:
+                # Same question, same documents, answered before: replay it.
+                # The payload carries cached_at, and the UI labels it as cached.
+                for stage in hit["stages"]:
+                    loop.call_soon_threadsafe(queue.put_nowait, ("stage", stage))
+                hit["payload"]["session_id"] = sid
+                loop.call_soon_threadsafe(queue.put_nowait, ("done", hit["payload"]))
+                _SESSION_UPLOADS.pop(sid, None)
+                loop.call_soon_threadsafe(queue.put_nowait, ("__end__", {}))
+                return
+
             state = graph.initial_state(
-                q, session_id=sid, uploads=_SESSION_UPLOADS.get(sid, []), max_rounds=rounds
+                q, session_id=sid, uploads=uploads, max_rounds=rounds
             )
             final_state: Dict[str, Any] = {}
+            stages: List[Dict[str, Any]] = []
             try:
                 for chunk in graph.WORKFLOW.stream(
                     state, config={"recursion_limit": 40}, stream_mode="updates"
                 ):
                     for node, update in chunk.items():
                         final_state.update(update)
-                        loop.call_soon_threadsafe(
-                            queue.put_nowait, ("stage", _stage_payload(node, final_state))
-                        )
+                        stages.append(_stage_payload(node, final_state))
+                        loop.call_soon_threadsafe(queue.put_nowait, ("stage", stages[-1]))
                 payload = graph.serialise(final_state)
                 audit.save_run(payload)
+                _cache_put(key, stages, payload)
                 loop.call_soon_threadsafe(queue.put_nowait, ("done", payload))
             except Exception as exc:  # noqa: BLE001
                 log.exception("stream pipeline failed")

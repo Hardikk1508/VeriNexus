@@ -80,8 +80,10 @@ def draft(query: str, plan_obj: Dict[str, Any], chunks: List[Chunk]) -> Tuple[st
             max_tokens=1400,
         )
     except LLMError as exc:
+        # Abort the run with the real reason instead of carrying a placeholder
+        # draft through every later stage into a "0% UNSUPPORTED" result.
         log.error("draft failed: %s", exc)
-        return ("The drafting step failed. Please retry.", mapping)
+        raise LLMError(f"The language model could not write a draft: {exc}") from exc
 
     return normalise_markers(text.strip()), mapping
 

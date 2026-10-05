@@ -39,6 +39,8 @@ class Settings(BaseSettings):
     VERIFY_WORKERS: int = 4
     # Each claim costs one ~1.5k-token judge call; Groq allows 8k tokens/min per model.
     MAX_CLAIMS: int = 8
+    # Identical question + identical attachments -> stored result, no LLM calls.
+    RESULT_CACHE: bool = True
     # Never searched. Note this also hides Stack Overflow answers for programming
     # questions; trim the list if VeriNexus is used for those.
     WEB_EXCLUDE_DOMAINS: List[str] = [

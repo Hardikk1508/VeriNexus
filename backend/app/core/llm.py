@@ -81,9 +81,11 @@ def chat(
             wait = _cooldown[soonest] - now
             if wait > 20:
                 # every model is out for a while; fail now, not in minutes
+                log.warning("all models rate-limited (%s); last error: %s", ", ".join(chain), last_err)
+                when = f"{wait:.0f} seconds" if wait < 120 else f"{wait / 60:.0f} minutes"
                 raise LLMError(
-                    f"all Groq models rate-limited ({', '.join(chain)}); "
-                    f"next one free in {wait:.0f}s. Last error: {last_err}"
+                    "the language model's free-tier quota is used up for now "
+                    f"(Groq rate limit). Try again in about {when}."
                 )
             time.sleep(wait)
             ready = [soonest]

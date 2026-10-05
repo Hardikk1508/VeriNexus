@@ -613,6 +613,14 @@ export default function App() {
                     title="Centrality-weighted mean of the claims kept in the answer, after penalties for conflicting or single-source evidence"
                   >
                     Answer confidence
+                    {result.cached_at && (
+                      <span
+                        className="cached-chip"
+                        title="This exact question (with the same attachments) was answered before; the stored result is shown without re-running the pipeline."
+                      >
+                        cached result · {new Date(result.cached_at).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}
+                      </span>
+                    )}
                   </div>
                   <Chip band={result.band} />
                   {result.needs_human_review && (
