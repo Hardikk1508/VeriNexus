@@ -53,10 +53,35 @@ def embedder():
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
+# Words too generic to tie a question to one table row or column.
+_HEADER_STOP = {
+    "the", "and", "for", "with", "what", "which", "has", "have", "this", "that",
+    "study", "table", "value", "values", "content", "contents", "total", "basis",
+    "part", "parts", "plant", "highest", "lowest", "according", "supports",
+}
 
 
 def _tokenize(text: str) -> List[str]:
     return _TOKEN_RE.findall(text.lower())
+
+
+def _header_ranking(query: str, chunks: List[Chunk]) -> List[str]:
+    """Table chunks whose row/column header names a word from the question.
+
+    Neither ranker above can find "Protein Dry basis: Flesh = 5.76; Seed = 24.69..."
+    for "which part has the highest protein content?" — a row of numbers is
+    neither semantically nor lexically close to a question. A header that names
+    the asked-about quantity is the strongest signal there is.
+    """
+    want = {t for t in _tokenize(query) if len(t) > 2 and t not in _HEADER_STOP}
+    scored = []
+    for c in chunks:
+        if " · " not in c.title:
+            continue
+        hits = len(want & set(_tokenize(c.title.split(" · ", 1)[1])))
+        if hits:
+            scored.append((hits, c.chunk_id))
+    return [cid for _, cid in sorted(scored, key=lambda s: -s[0])]
 
 
 def rrf_fuse(rankings: List[List[str]], k: int = 60) -> List[Tuple[str, float]]:
@@ -191,7 +216,8 @@ class EvidenceStore:
             for i in sorted(up_idx, key=lambda i: scores[i], reverse=True)[:40]
             if scores[i] > 0
         ]
-        fused = rrf_fuse([dense, sparse], k=settings.RRF_K)
+        headers = _header_ranking(query, [self._chunks[self._order[i]] for i in up_idx])
+        fused = rrf_fuse([dense, sparse, headers], k=settings.RRF_K)
         return [self._chunks[cid] for cid, _ in fused[:k]]
 
     def search_diverse(self, query: str, k: int = 5, per_domain: int = 2) -> List[Chunk]:

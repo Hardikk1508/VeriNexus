@@ -14,12 +14,16 @@ def research(
     store: EvidenceStore,
     queries: List[str],
     deep: bool = False,
+    question: str = "",
 ) -> Tuple[List[Source], int]:
-    """Run web searches and add results to the store. Returns (new_sources, chunks_added)."""
+    """Run web searches and add results to the store. Returns (new_sources, chunks_added).
+
+    question: the user's original question, used to drop off-topic results.
+    """
     if not queries:
         return [], 0
     try:
-        sources, chunks = web_search(queries, deep=deep)
+        sources, chunks = web_search(queries, deep=deep, question=question)
     except Exception as exc:  # noqa: BLE001
         log.error("web research failed: %s", exc)
         return [], 0

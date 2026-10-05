@@ -120,7 +120,7 @@ def node_research(state: GraphState) -> GraphState:
     scoped = document_scoped(state)
     queries = [] if scoped else planner.all_search_queries(state["plan"])
     web_sources, web_chunks = researcher.research(
-        store, queries, deep=state["plan"].get("contested", False)
+        store, queries, deep=state["plan"].get("contested", False), question=state["query"]
     )
 
     state["sources"] = researcher.merge_sources(
@@ -214,8 +214,10 @@ def node_repair(state: GraphState) -> GraphState:
     t0 = time.time()
     store = get_store(state["session_id"])
     weak = failing_claims(state.get("claims", []))
-    queries = responder.repair_queries(weak)
-    new_sources, added = researcher.research(store, queries, deep=True)
+    queries = responder.repair_queries(weak, state["query"])
+    new_sources, added = researcher.research(
+        store, queries, deep=True, question=state["query"]
+    )
     state["sources"] = researcher.merge_sources(state.get("sources", []), new_sources)
     state["repair_round"] = state.get("repair_round", 0) + 1
     _audit(

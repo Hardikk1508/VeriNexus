@@ -98,6 +98,8 @@ Rules:
   over the subject from the surrounding sentence.
 - Skip pure connective, hedging, or meta sentences ("This is a complex topic",
   "The evidence does not cover Y"). Extract only assertions about the world.
+  Never output a statement about the evidence, the sources, or what is missing
+  from them - those are not facts and cannot be verified.
 - centrality is "core" if removing the claim would materially change the answer to the
   user's question, otherwise "supporting".
 - cited: the evidence markers that appeared on the source sentence, e.g. ["E3","E7"].
@@ -118,6 +120,20 @@ DRAFT ANSWER:
 Return the JSON."""
 
 _SENT_RE = re.compile(r"(?<=[.!?])\s+")
+# Statements about the evidence rather than the world ("The evidence does not
+# provide protein values"). Checked as facts they always fail, and repair then
+# web-searches their topic-free wording and drags in unrelated pages.
+_META_RE = re.compile(
+    r"\b(the|this|these|provided|available|retrieved|cited)\s+"
+    r"(evidence|sources?|excerpts?|context|passages?)\b"
+    r"|\b(study|paper|document|article|text|data)\s+(does|do|did)\s+not\s+"
+    r"(provide|specify|mention|give|include|report|state|contain|list)\b",
+    re.I,
+)
+
+
+def is_meta_claim(text: str) -> bool:
+    return bool(_META_RE.search(text))
 _MARKER_RE = re.compile(r"\[E(\d+)\]")
 
 
@@ -127,7 +143,7 @@ def _fallback_claims(draft_text: str) -> List[Claim]:
     out = []
     for i, s in enumerate(_SENT_RE.split(body), start=1):
         s = s.strip()
-        if len(s.split()) < 6:
+        if len(s.split()) < 6 or is_meta_claim(s):
             continue
         cited = [f"E{m}" for m in _MARKER_RE.findall(s)]
         text = _MARKER_RE.sub("", s).strip()
@@ -156,7 +172,7 @@ def extract_claims(query: str, draft_text: str) -> List[Claim]:
     claims: List[Claim] = []
     for i, c in enumerate(out.get("claims", [])[:12], start=1):
         text = (c.get("text") or "").strip()
-        if len(text.split()) < 4:
+        if len(text.split()) < 4 or is_meta_claim(text):
             continue
         centrality = "supporting" if str(c.get("centrality")) == "supporting" else "core"
         cited = [str(x).upper() for x in (c.get("cited") or []) if x]
@@ -241,13 +257,15 @@ REPAIR_SYSTEM = """You write targeted web search queries to find evidence for sp
 unverified claims. Reply with JSON only.
 
 Write keyword-style queries, not questions. Include the distinguishing entities, numbers
-and dates from the claim - those are what failed to verify. One or two queries per claim,
-maximum 6 total.
+and dates from the claim - those are what failed to verify. Every query must also name
+the subject of the original question, so no query can drift off-topic. One or two
+queries per claim, maximum 6 total.
 
 JSON schema: {"queries": ["...", "..."]}"""
 
 
-def repair_queries(claims: List[Claim]) -> List[str]:
+def repair_queries(claims: List[Claim], question: str = "") -> List[str]:
+    claims = [c for c in claims if not is_meta_claim(c.text)]
     if not claims:
         return []
     body = "\n".join(f"- {c.text}" for c in claims[:6])
@@ -255,7 +273,11 @@ def repair_queries(claims: List[Claim]) -> List[str]:
         out = chat_json(
             [
                 {"role": "system", "content": REPAIR_SYSTEM},
-                {"role": "user", "content": f"UNVERIFIED CLAIMS:\n{body}\n\nReturn the JSON."},
+                {
+                    "role": "user",
+                    "content": f"ORIGINAL QUESTION:\n{question}\n\n"
+                    f"UNVERIFIED CLAIMS:\n{body}\n\nReturn the JSON.",
+                },
             ],
             temperature=0.1,
             max_tokens=600,
@@ -263,7 +285,8 @@ def repair_queries(claims: List[Claim]) -> List[str]:
         qs = [str(q).strip() for q in out.get("queries", []) if str(q).strip()]
         return qs[:6]
     except LLMError:
-        return [c.text[:200] for c in claims[:3]]
+        topic = " ".join(question.split()[:12])
+        return [f"{topic} {c.text[:150]}".strip() for c in claims[:3]]
 
 
 def attach_citations(claims: List[Claim], mapping: Dict[str, Chunk]) -> None:

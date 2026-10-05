@@ -24,6 +24,11 @@ class Settings(BaseSettings):
     # ---------------------------------------------------------------- web evidence
     TAVILY_API_KEY: str = ""
     RESULTS_PER_QUERY: int = 5
+    # Min cosine between the user's question and a result's title + snippet.
+    # Measured: on-topic results 0.48-0.66, off-topic ("is it good" -> Spotify,
+    # Quora, Reddit) -0.07-0.13. Tavily's own score could not separate them:
+    # junk scored 0.66, a relevant ScienceDirect paper 0.46.
+    WEB_RELEVANCE_MIN: float = 0.30
 
     # ---------------------------------------------------------------- storage
     MONGODB_URI: str = ""
