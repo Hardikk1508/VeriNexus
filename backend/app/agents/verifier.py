@@ -62,42 +62,45 @@ Judge every evidence item. Return the JSON."""
 
 # Sentence boundary: punctuation, whitespace, then something that starts a sentence.
 _SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\[(])")
-_FOCUS_WINDOWS = 3
+_FOCUS_WINDOWS = 2
 
 
 def _focus(claim: str, chunks: List[Chunk]):
     """Pick the few sentences of each passage that bear on the claim.
 
-    A 220-word chunk is mostly about other things; judging a claim against all of
-    it dilutes the NLI signal and, for the LLM judge, sends ~3x the tokens (the
-    whole-chunk version took 300 s on Groq's free tier, almost all rate-limit
-    waits). Windows are single sentences and adjacent pairs (a claim can span
-    two); the top _FOCUS_WINDOWS per chunk by embedding similarity are kept.
+    A ~1000-char chunk is mostly about other things; judging a claim against all
+    of it dilutes the NLI signal and, for the LLM judge, sends several times the
+    tokens (the whole-chunk version took 300 s on Groq's free tier, almost all
+    rate-limit waits). Sentences are ranked by embedding similarity to the claim;
+    each of the top _FOCUS_WINDOWS is kept together with the sentence after it,
+    since a claim often spans two. Embeddings go through the shared cache: the
+    same sentences come up for many claims.
 
     Returns (claim_vec, {chunk_id: [(window_text, sim), ...] best first}, {chunk_id: chunk_sim}).
     """
-    from app.core.retrieval import embedder
+    from app.core.retrieval import embed_cached
 
-    windows: Dict[str, List[str]] = {}
+    sents: Dict[str, List[str]] = {}
     for c in chunks:
         # Table chunks are one sentence by construction; splitting would cut the
         # caption (units) off the values.
-        sents = [c.text] if " · " in c.title else [s for s in _SENT_SPLIT.split(c.text) if s.strip()]
-        sents = sents or [c.text]
-        windows[c.chunk_id] = sents + [f"{a} {b}" for a, b in zip(sents, sents[1:])]
+        parts = [c.text] if " · " in c.title else [s for s in _SENT_SPLIT.split(c.text) if s.strip()]
+        sents[c.chunk_id] = parts or [c.text]
 
-    flat = [w for c in chunks for w in windows[c.chunk_id]]
-    vecs = embedder().encode([claim] + [c.text for c in chunks] + flat)
-    claim_vec, chunk_vecs, win_vecs = vecs[0], vecs[1 : 1 + len(chunks)], vecs[1 + len(chunks) :]
+    claim_vec = embed_cached([claim])[0]
+    chunk_vecs = embed_cached([c.text for c in chunks], keys=[c.chunk_id for c in chunks])
+    flat = [s for c in chunks for s in sents[c.chunk_id]]
+    sent_vecs = embed_cached(flat)
 
     focus: Dict[str, List] = {}
     chunk_sim: Dict[str, float] = {}
     i = 0
     for c, cv in zip(chunks, chunk_vecs):
-        ws = windows[c.chunk_id]
-        sims = [float(claim_vec @ v) for v in win_vecs[i : i + len(ws)]]
-        i += len(ws)
-        focus[c.chunk_id] = sorted(zip(ws, sims), key=lambda t: -t[1])[:_FOCUS_WINDOWS]
+        ss = sents[c.chunk_id]
+        sims = [float(claim_vec @ v) for v in sent_vecs[i : i + len(ss)]]
+        i += len(ss)
+        top = sorted(range(len(ss)), key=lambda j: -sims[j])[:_FOCUS_WINDOWS]
+        focus[c.chunk_id] = [(" ".join(ss[j : j + 2]), sims[j]) for j in top]
         chunk_sim[c.chunk_id] = float(claim_vec @ cv)
     return claim_vec, focus, chunk_sim
 
@@ -197,7 +200,9 @@ def _nli_local(claim: str, chunks: List[Chunk], focus: Dict[str, List]) -> Dict[
 # ------------------------------------------------------------------ LLM NLI
 
 
-def _nli_llm(claim: str, chunks: List[Chunk], focus: Dict[str, List]) -> Dict[str, Dict]:
+def _nli_llm(
+    claim: str, chunks: List[Chunk], focus: Dict[str, List], model: Optional[str] = None
+) -> Dict[str, Dict]:
     blocks = []
     for i, c in enumerate(chunks, start=1):
         blocks.append(f"[E{i}] (source: {c.domain})\n{_focus_text(c, focus[c.chunk_id])}")
@@ -209,12 +214,18 @@ def _nli_llm(claim: str, chunks: List[Chunk], focus: Dict[str, List]) -> Dict[st
                 {"role": "system", "content": SYSTEM},
                 {"role": "user", "content": USER.format(claim=claim, evidence=evidence_txt)},
             ],
+            model=model,
             temperature=0.0,
             max_tokens=1200,
         )
     except LLMError as exc:
         log.warning("NLI call failed for claim %r: %s", claim[:60], exc)
-        return {c.chunk_id: {"entail": 0.0, "neutral": 1.0, "contradict": 0.0} for c in chunks}
+        # Shown in the "why?" panel: a claim scored this way was not judged at all.
+        note = "NOT CHECKED: no judge model available (Groq rate limit)"
+        return {
+            c.chunk_id: {"entail": 0.0, "neutral": 1.0, "contradict": 0.0, "_reason": note}
+            for c in chunks
+        }
 
     by_index: Dict[int, Dict] = {}
     for j in out.get("judgements", []):
@@ -275,7 +286,7 @@ def _guard(claim: str, chunks: List[Chunk], probs: Dict[str, Dict], chunk_sim: D
             p["contradict"] = min(p["contradict"], settings.GUARD_MAX_CONTRA_OFF_TOPIC)
 
 
-def _nli(claim: str, chunks: List[Chunk]) -> Dict[str, Dict]:
+def _nli(claim: str, chunks: List[Chunk], model: Optional[str] = None) -> Dict[str, Dict]:
     if not chunks:
         return {}
     _, focus, chunk_sim = _focus(claim, chunks)
@@ -286,7 +297,7 @@ def _nli(claim: str, chunks: List[Chunk]) -> Dict[str, Dict]:
         except Exception as exc:  # noqa: BLE001
             log.warning("local NLI unavailable (%s); falling back to LLM judge", exc)
     if probs is None:
-        probs = _nli_llm(claim, chunks, focus)
+        probs = _nli_llm(claim, chunks, focus, model)
     _guard(claim, chunks, probs, chunk_sim)
     return probs
 
@@ -303,7 +314,9 @@ def warm_up() -> None:
 # ------------------------------------------------------------------ public
 
 
-def verify_claim(claim: Claim, store: EvidenceStore, k: Optional[int] = None) -> Claim:
+def verify_claim(
+    claim: Claim, store: EvidenceStore, k: Optional[int] = None, model: Optional[str] = None
+) -> Claim:
     """Retrieve evidence for one claim, run NLI, and compute its CEVS score."""
     k = k or settings.EVIDENCE_PER_CLAIM
     chunks = store.search_diverse(claim.text, k=k, per_domain=2)
@@ -312,7 +325,7 @@ def verify_claim(claim: Claim, store: EvidenceStore, k: Optional[int] = None) ->
         claim.verdicts = []
         return score_claim(claim)
 
-    probs = _nli(claim.text, chunks)
+    probs = _nli(claim.text, chunks, model)
     from app.core.scoring import source_authority
 
     verdicts = []
@@ -340,4 +353,14 @@ def verify_claim(claim: Claim, store: EvidenceStore, k: Optional[int] = None) ->
 
 
 def verify_all(claims: List[Claim], store: EvidenceStore) -> List[Claim]:
-    return [verify_claim(c, store) for c in claims]
+    """Claims are independent; each is mostly a network wait on the judge."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    # The local model gains nothing from threads competing for one CPU/GPU.
+    workers = 1 if settings.NLI_BACKEND == "local" else max(1, settings.VERIFY_WORKERS)
+    # Alternate judge models: Groq's per-minute token limit (8k) is per model, so
+    # two models judge twice as many claims a minute. chat() still falls back on 429.
+    models = list(dict.fromkeys([settings.GROQ_MODEL, settings.GROQ_FAST_MODEL]))
+    jobs = [(c, models[i % len(models)]) for i, c in enumerate(claims)]
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        return list(pool.map(lambda job: verify_claim(job[0], store, model=job[1]), jobs))

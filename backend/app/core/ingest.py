@@ -134,6 +134,10 @@ _QUERY_STOP = {
 }
 
 
+def _tokens(text: str) -> List[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
 def anchor_query(query: str, question: str) -> str:
     """Prefix a search query with the question's key terms if it shares none.
 
@@ -169,11 +173,12 @@ def web_search(
 
         qvec = embedder().encode([question])[0]
 
-    for q in queries:
-        if question:
-            q = anchor_query(q, question)
+    if question:
+        queries = [anchor_query(q, question) for q in queries]
+
+    def run(q: str):
         try:
-            res = cli.search(
+            return q, cli.search(
                 query=q,
                 max_results=per_query,
                 search_depth="advanced" if deep else "basic",
@@ -182,8 +187,18 @@ def web_search(
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("tavily search failed for %r: %s", q, exc)
-            continue
+            return q, {}
 
+    # Searches are independent network waits: run them together, not in turn.
+    from concurrent.futures import ThreadPoolExecutor
+
+    with ThreadPoolExecutor(max_workers=max(1, min(len(queries), 6))) as pool:
+        responses = list(pool.map(run, queries))
+
+    # Words a passage must share with the question/queries to be worth embedding.
+    want = {t for t in _tokens(" ".join([question] + queries)) if len(t) > 3 and t not in _QUERY_STOP}
+
+    for q, res in responses:
         for item in res.get("results", []):
             url = item.get("url") or ""
             if not url or url in seen_urls:
@@ -216,6 +231,13 @@ def web_search(
             ch = chunk_text(body, src)
             if not ch:
                 continue
+            # Embedding is the slowest step (~30 chunks/s on CPU) and a full page
+            # is 20-30 chunks, most of them navigation, footers and side topics.
+            # Keep the page's chunks that share the most words with the question.
+            if len(ch) > settings.WEB_CHUNKS_PER_PAGE:
+                ranked = sorted(ch, key=lambda c: -len(want & set(_tokens(c.text))))
+                keep = {c.chunk_id for c in ranked[: settings.WEB_CHUNKS_PER_PAGE]}
+                ch = [c for c in ch if c.chunk_id in keep]
             src.chunk_count = len(ch)
             seen_urls[url] = src
             all_chunks.extend(ch)

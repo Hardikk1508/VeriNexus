@@ -83,7 +83,7 @@ def draft(query: str, plan_obj: Dict[str, Any], chunks: List[Chunk]) -> Tuple[st
         log.error("draft failed: %s", exc)
         return ("The drafting step failed. Please retry.", mapping)
 
-    return text.strip(), mapping
+    return normalise_markers(text.strip()), mapping
 
 
 # ------------------------------------------------------------------ decompose
@@ -104,7 +104,7 @@ Rules:
   user's question, otherwise "supporting".
 - cited: the evidence markers that appeared on the source sentence, e.g. ["E3","E7"].
   Use an empty list if the sentence carried no marker.
-- Between 3 and 12 claims.
+- Between 3 and {max_claims} claims. If the draft has more, keep the core ones.
 
 JSON schema:
 {"claims": [
@@ -120,6 +120,14 @@ DRAFT ANSWER:
 Return the JSON."""
 
 _SENT_RE = re.compile(r"(?<=[.!?])\s+")
+# gpt-oss-120b (the fallback model) cites as 【E1】 or 【E1†L3-L5】; the UI and
+# citation parsing expect [E1].
+_ODD_MARKER_RE = re.compile(r"【\s*(E\d+)[^】]*】")
+
+
+def normalise_markers(text: str) -> str:
+    text = re.sub("[\u200b\u200c\u200d\u2060\ufeff]", "", text)  # zero-width chars
+    return _ODD_MARKER_RE.sub(r"[\1]", text)
 # Statements about the evidence rather than the world ("The evidence does not
 # provide protein values"). Checked as facts they always fail, and repair then
 # web-searches their topic-free wording and drags in unrelated pages.
@@ -150,7 +158,7 @@ def _fallback_claims(draft_text: str) -> List[Claim]:
         out.append(
             Claim(claim_id=f"c{i}", text=text, centrality="core", cited=cited)
         )
-        if len(out) >= 12:
+        if len(out) >= settings.MAX_CLAIMS:
             break
     return out
 
@@ -159,7 +167,10 @@ def extract_claims(query: str, draft_text: str) -> List[Claim]:
     try:
         out = chat_json(
             [
-                {"role": "system", "content": CLAIM_SYSTEM},
+                {
+                    "role": "system",
+                    "content": CLAIM_SYSTEM.replace("{max_claims}", str(settings.MAX_CLAIMS)),
+                },
                 {"role": "user", "content": CLAIM_USER.format(query=query, draft=draft_text)},
             ],
             temperature=0.0,
@@ -170,7 +181,7 @@ def extract_claims(query: str, draft_text: str) -> List[Claim]:
         return _fallback_claims(draft_text)
 
     claims: List[Claim] = []
-    for i, c in enumerate(out.get("claims", [])[:12], start=1):
+    for i, c in enumerate(out.get("claims", [])[: settings.MAX_CLAIMS], start=1):
         text = (c.get("text") or "").strip()
         if len(text.split()) < 4 or is_meta_claim(text):
             continue
@@ -233,7 +244,7 @@ def finalise(query: str, draft_text: str, claims: List[Claim]) -> str:
         )
 
     try:
-        return chat(
+        text = chat(
             [
                 {"role": "system", "content": FINAL_SYSTEM},
                 {
@@ -246,6 +257,7 @@ def finalise(query: str, draft_text: str, claims: List[Claim]) -> str:
             temperature=0.2,
             max_tokens=1400,
         ).strip()
+        return normalise_markers(text)
     except LLMError as exc:
         log.error("finalise failed, returning draft: %s", exc)
         return draft_text

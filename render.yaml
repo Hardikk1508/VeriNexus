@@ -13,8 +13,9 @@ services:
         sync: false
       - key: GROQ_MODEL
         value: openai/gpt-oss-20b
+      # Fallback when gpt-oss-20b hits its daily token limit (separate quota).
       - key: GROQ_FAST_MODEL
-        value: openai/gpt-oss-20b
+        value: openai/gpt-oss-120b
       - key: TAVILY_API_KEY
         sync: false
       - key: MONGODB_URI
@@ -41,5 +42,6 @@ services:
         value: "3"
       - key: DRAFT_CONTEXT_CHUNKS
         value: "8"
+      # 0 = no re-research round: roughly halves time and Groq tokens per run.
       - key: MAX_REPAIR_ROUNDS
-        value: "1"
+        value: "0"

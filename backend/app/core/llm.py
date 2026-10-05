@@ -21,7 +21,9 @@ def client() -> Groq:
     if _client is None:
         if not settings.GROQ_API_KEY:
             raise RuntimeError("GROQ_API_KEY is not set. Copy .env.example to .env.")
-        _client = Groq(api_key=settings.GROQ_API_KEY)
+        # max_retries=0: the SDK otherwise retries a 429 itself, sleeping on
+        # Groq's retry-after (40+ s measured) before chat() can switch models.
+        _client = Groq(api_key=settings.GROQ_API_KEY, max_retries=0, timeout=45.0)
     return _client
 
 
@@ -35,6 +37,26 @@ _RETRYABLE = (
 )
 
 
+# model -> unix time until which it is rate-limited. Each Groq model has its own
+# per-minute and per-day token budget, so a limited model is skipped, not waited on.
+_cooldown: Dict[str, float] = {}
+_WAIT_RE = re.compile(r"try again in (?:(\d+)h)?(?:(\d+)m)?(?:([\d.]+)s)?")
+
+
+def _limited_for(msg: str) -> float:
+    """Seconds Groq says to wait, from 'Please try again in 18m7.3s'."""
+    m = _WAIT_RE.search(msg)
+    if not m or not any(m.groups()):
+        return 60.0
+    h, mins, secs = (float(g) if g else 0.0 for g in m.groups())
+    return h * 3600 + mins * 60 + secs
+
+
+def _chain(model: Optional[str]) -> List[str]:
+    chain = [model or settings.GROQ_MODEL, settings.GROQ_FAST_MODEL, *settings.GROQ_FALLBACK_MODELS]
+    return list(dict.fromkeys(m for m in chain if m))
+
+
 def chat(
     messages: List[Dict[str, str]],
     model: Optional[str] = None,
@@ -43,12 +65,29 @@ def chat(
     json_mode: bool = False,
     retries: int = 4,
 ) -> str:
-    """Single completion. Falls back to the fast model on the final attempt."""
-    primary = model or settings.GROQ_MODEL
+    """Single completion over a chain of models.
+
+    A rate-limited model (429, per-minute or per-day) is put on cooldown and the
+    next model is tried at once; only when every model is limited do we sleep.
+    """
+    chain = _chain(model)
     last_err: Optional[Exception] = None
 
     for attempt in range(retries):
-        use_model = primary if attempt < retries - 1 else settings.GROQ_FAST_MODEL
+        now = time.time()
+        ready = [m for m in chain if _cooldown.get(m, 0) <= now]
+        if not ready:
+            soonest = min(chain, key=lambda m: _cooldown[m])
+            wait = _cooldown[soonest] - now
+            if wait > 20:
+                # every model is out for a while; fail now, not in minutes
+                raise LLMError(
+                    f"all Groq models rate-limited ({', '.join(chain)}); "
+                    f"next one free in {wait:.0f}s. Last error: {last_err}"
+                )
+            time.sleep(wait)
+            ready = [soonest]
+        use_model = ready[0]
         kwargs: Dict[str, Any] = {
             "model": use_model,
             "messages": messages,
@@ -65,6 +104,9 @@ def chat(
             kwargs["reasoning_effort"] = "low"
             kwargs["include_reasoning"] = False
             kwargs["max_tokens"] = max_tokens + 2048
+        elif "qwen" in use_model:
+            kwargs["reasoning_format"] = "hidden"
+            kwargs["max_tokens"] = max_tokens + 2048
         try:
             resp = client().chat.completions.create(**kwargs)
             text = (resp.choices[0].message.content or "").strip()
@@ -76,6 +118,10 @@ def chat(
         except Exception as exc:  # noqa: BLE001
             last_err = exc
             msg = str(exc).lower()
+            if "429" in msg or "rate limit" in msg:
+                _cooldown[use_model] = time.time() + _limited_for(msg)
+                log.warning("groq %s rate-limited for %.0fs; switching model", use_model, _limited_for(msg))
+                continue
             if not any(t in msg for t in _RETRYABLE) and attempt >= 1:
                 break
             if attempt == retries - 1:

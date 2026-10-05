@@ -19,7 +19,10 @@ class Settings(BaseSettings):
     GROQ_API_KEY: str = ""
     GROQ_MODEL: str = "llama-3.3-70b-versatile"
     # Used on the final retry when the primary model is rate-limited or erroring.
-    GROQ_FAST_MODEL: str = "llama-3.1-8b-instant"
+    GROQ_FAST_MODEL: str = "openai/gpt-oss-120b"
+    # Tried in order when the models above are rate-limited. Each Groq model has
+    # its own daily token budget (gpt-oss-20b: 200k/day, ~5 full runs).
+    GROQ_FALLBACK_MODELS: List[str] = ["openai/gpt-oss-120b", "qwen/qwen3.8-27b"]
 
     # ---------------------------------------------------------------- web evidence
     TAVILY_API_KEY: str = ""
@@ -29,6 +32,13 @@ class Settings(BaseSettings):
     # Quora, Reddit) -0.07-0.13. Tavily's own score could not separate them:
     # junk scored 0.66, a relevant ScienceDirect paper 0.46.
     WEB_RELEVANCE_MIN: float = 0.30
+    # Chunks kept per web page (best keyword match to the question). Whole pages
+    # gave ~260 chunks per question and ~30 s of embedding on CPU.
+    WEB_CHUNKS_PER_PAGE: int = 6
+    # Claims verified concurrently (each is one Groq call for the LLM judge).
+    VERIFY_WORKERS: int = 4
+    # Each claim costs one ~1.5k-token judge call; Groq allows 8k tokens/min per model.
+    MAX_CLAIMS: int = 8
     # Never searched. Note this also hides Stack Overflow answers for programming
     # questions; trim the list if VeriNexus is used for those.
     WEB_EXCLUDE_DOMAINS: List[str] = [

@@ -104,11 +104,25 @@ async def upload(
     _SESSION_UPLOADS.setdefault(session_id, []).append(
         {"path": dest, "name": file.filename}
     )
+    threading.Thread(target=_pre_embed, args=(dest, file.filename), daemon=True).start()
     return {
         "session_id": session_id,
         "name": file.filename,
         "attached": len(_SESSION_UPLOADS[session_id]),
     }
+
+
+def _pre_embed(path: str, name: str) -> None:
+    """Parse and embed an upload while the user is still typing the question;
+    the research step then finds every vector in the cache."""
+    from app.core.ingest import pdf_to_source
+    from app.core.retrieval import embed_cached
+
+    try:
+        _, chunks = pdf_to_source(path, name)
+        embed_cached([c.text for c in chunks], keys=[c.chunk_id for c in chunks])
+    except Exception:  # noqa: BLE001
+        log.exception("pre-embedding %s failed; it will be embedded at research time", name)
 
 
 # ------------------------------------------------------------------ research

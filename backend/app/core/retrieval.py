@@ -7,6 +7,7 @@ numbers - which are precisely the tokens a verification step must check. Hence t
 import logging
 import re
 import threading
+from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 
 from app.config import settings
@@ -16,6 +17,12 @@ log = logging.getLogger("verinexus.retrieval")
 
 _model = None
 _model_lock = threading.Lock()
+
+# chunk_id -> vector. Chunk ids hash their text, so a hit is the same text: the
+# same attached PDF or web page asked about again is not re-embedded.
+_VEC_CACHE: "OrderedDict[str, list]" = OrderedDict()
+_VEC_CACHE_MAX = 5000
+_vec_lock = threading.Lock()
 
 
 class _OnnxEmbedder:
@@ -50,6 +57,28 @@ def embedder():
                 log.info("loading embedding model %s (onnx)", settings.EMBED_MODEL)
                 _model = _OnnxEmbedder()
     return _model
+
+
+def embed_cached(texts: List[str], keys: Optional[List[str]] = None):
+    """Embed texts through the shared vector cache (keyed by chunk id when given,
+    else by a hash of the text). Verification embeds the same sentences for many
+    claims; without the cache that was ~15 s per question on CPU."""
+    import hashlib
+
+    import numpy as np
+
+    keys = keys or ["t:" + hashlib.sha1(t.encode("utf-8", "ignore")).hexdigest() for t in texts]
+    with _vec_lock:
+        found = [_VEC_CACHE.get(k) for k in keys]
+    todo = [i for i, v in enumerate(found) if v is None]
+    if todo:
+        vecs = embedder().encode([texts[i] for i in todo], normalize_embeddings=True)
+        with _vec_lock:
+            for i, v in zip(todo, vecs):
+                found[i] = _VEC_CACHE[keys[i]] = v.tolist()
+            while len(_VEC_CACHE) > _VEC_CACHE_MAX:
+                _VEC_CACHE.popitem(last=False)
+    return np.asarray(found, dtype=np.float32)
 
 
 _TOKEN_RE = re.compile(r"[a-z0-9]+")
@@ -136,12 +165,21 @@ class EvidenceStore:
         if not fresh:
             return 0
 
-        vectors = embedder().encode(
-            [c.text for c in fresh], normalize_embeddings=True, show_progress_bar=False
-        )
+        with _vec_lock:
+            cached = {c.chunk_id: _VEC_CACHE.get(c.chunk_id) for c in fresh}
+        todo = [c for c in fresh if cached[c.chunk_id] is None]
+        if todo:
+            vecs = embedder().encode(
+                [c.text for c in todo], normalize_embeddings=True, show_progress_bar=False
+            )
+            with _vec_lock:
+                for c, v in zip(todo, vecs):
+                    cached[c.chunk_id] = _VEC_CACHE[c.chunk_id] = v.tolist()
+                while len(_VEC_CACHE) > _VEC_CACHE_MAX:
+                    _VEC_CACHE.popitem(last=False)
         self._col.add(
             ids=[c.chunk_id for c in fresh],
-            embeddings=[v.tolist() for v in vectors],
+            embeddings=[cached[c.chunk_id] for c in fresh],
             documents=[c.text for c in fresh],
             metadatas=[
                 {
@@ -218,7 +256,12 @@ class EvidenceStore:
         ]
         headers = _header_ranking(query, [self._chunks[self._order[i]] for i in up_idx])
         fused = rrf_fuse([dense, sparse, headers], k=settings.RRF_K)
-        return [self._chunks[cid] for cid, _ in fused[:k]]
+        # A table row/column whose header names the asked-about quantity gets a
+        # seat outright: as one RRF vote among three it lost to prose passages
+        # that merely mention the word, and the values never reached the draft.
+        lead = headers[: min(2, k)]
+        rest = [cid for cid, _ in fused if cid not in lead]
+        return [self._chunks[cid] for cid in (lead + rest)[:k]]
 
     def search_diverse(self, query: str, k: int = 5, per_domain: int = 2) -> List[Chunk]:
         """Hybrid search with a per-domain cap.
