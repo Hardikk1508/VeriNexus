@@ -42,49 +42,109 @@ def clean(text: str) -> str:
 # ------------------------------------------------------------------ chunking
 
 
+_SENTENCE_RE = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\[(])|\n{2,}")
+
+
+def _sentences(text: str, size: int) -> List[str]:
+    """Sentence split; a "sentence" longer than size (menus, tables, unpunctuated
+    web text) is cut into word runs of at most size chars."""
+    out: List[str] = []
+    for s in _SENTENCE_RE.split(text):
+        s = " ".join(s.split())
+        if not s:
+            continue
+        if len(s) <= size:
+            out.append(s)
+            continue
+        run: List[str] = []
+        for w in s.split():
+            if run and len(" ".join(run)) + len(w) + 1 > size:
+                out.append(" ".join(run))
+                run = []
+            run.append(w)
+        if run:
+            out.append(" ".join(run))
+    return out
+
+
 def chunk_text(
     text: str,
     source: Source,
-    words: Optional[int] = None,
+    size: Optional[int] = None,
     overlap: Optional[int] = None,
 ) -> List[Chunk]:
-    """Sliding word-window chunking with overlap.
+    """Pack whole sentences into chunks of about `size` chars, with consecutive
+    chunks sharing about `overlap` chars of trailing sentences.
 
-    Word windows rather than sentence splitting: verification needs chunks that are
-    long enough to carry a full premise, and sentence splitters fragment numeric and
-    tabular content badly.
+    Sentence boundaries mean a key result sentence is never split across two
+    chunks; the overlap keeps a sentence's neighbours (its subject, its units)
+    in the same chunk at least once.
     """
-    words = words or settings.CHUNK_WORDS
-    overlap = overlap or settings.CHUNK_OVERLAP
-    tokens = clean(text).split()
-    if not tokens:
+    size = size or settings.CHUNK_CHARS
+    overlap = overlap or settings.CHUNK_OVERLAP_CHARS
+    sents = _sentences(clean(text), size)
+    if not sents:
         return []
 
-    step = max(words - overlap, 1)
     chunks: List[Chunk] = []
-    for start in range(0, len(tokens), step):
-        window = tokens[start : start + words]
-        if len(window) < 25 and chunks:
-            break
-        body = " ".join(window)
+    cur: List[str] = []
+    fresh = 0  # sentences in cur not already emitted in the previous chunk
+    pos = 0  # char offset of cur[0] in the joined text
+
+    def emit():
+        body = " ".join(cur)
         chunks.append(
             Chunk(
-                chunk_id=f"{source.source_id}:{start}:{_hash(body)}",
+                chunk_id=f"{source.source_id}:{pos}:{_hash(body)}",
                 text=body,
                 source_id=source.source_id,
                 title=source.title,
                 url=source.url,
                 domain=source.domain,
                 kind=source.kind,
-                offset=start,
+                offset=pos,
             )
         )
-        if start + words >= len(tokens):
-            break
+
+    for s in sents:
+        if cur and len(" ".join(cur)) + 1 + len(s) > size:
+            emit()
+            keep: List[str] = []
+            for prev in reversed(cur):  # carry trailing sentences as overlap
+                if len(" ".join([prev] + keep)) > overlap:
+                    break
+                keep.insert(0, prev)
+            pos += len(" ".join(cur[: len(cur) - len(keep)])) + 1
+            cur, fresh = keep, 0
+        cur.append(s)
+        fresh += 1
+    if fresh:
+        emit()
     return chunks
 
 
 # ------------------------------------------------------------------ web
+
+_QUERY_STOP = {
+    "according", "about", "which", "what", "where", "when", "does", "this", "that",
+    "these", "those", "there", "their", "study", "paper", "document", "article",
+    "report", "highest", "lowest", "values", "value", "support", "supports", "with",
+    "from", "have", "between", "compared", "strongest", "most", "least",
+    "part", "parts", "content",
+}
+
+
+def anchor_query(query: str, question: str) -> str:
+    """Prefix a search query with the question's key terms if it shares none.
+
+    A query that has lost the topic ("evidence numerical percentages good enough")
+    still returns results — popular pages matching the generic words.
+    """
+    terms = [t for t in re.findall(r"[a-z0-9]+", question.lower())
+             if len(t) > 3 and t not in _QUERY_STOP]
+    if not terms or set(terms) & set(re.findall(r"[a-z0-9]+", query.lower())):
+        return query
+    return " ".join(dict.fromkeys(terms[:4])) + " " + query
 
 
 def web_search(
@@ -110,12 +170,15 @@ def web_search(
         qvec = embedder().encode([question])[0]
 
     for q in queries:
+        if question:
+            q = anchor_query(q, question)
         try:
             res = cli.search(
                 query=q,
                 max_results=per_query,
                 search_depth="advanced" if deep else "basic",
                 include_raw_content=True,
+                exclude_domains=settings.WEB_EXCLUDE_DOMAINS,
             )
         except Exception as exc:  # noqa: BLE001
             log.warning("tavily search failed for %r: %s", q, exc)
@@ -195,7 +258,8 @@ def _header_cells(line: list, min_x: float, gap: float = 4.0) -> List[list]:
 
 
 def _parse_table(page, top: float, bottom: float):
-    """Rebuild one captioned table as (column names, [(row label, {col: value})]).
+    """Rebuild one captioned table as
+    (column names, [(row label, {col: value})], (top y, bottom y of the last row)).
 
     Plain text extraction scatters a table cell by cell, so "Seed", "Protein" and
     "24.69" end up far apart and no chunk carries all three. Values in these
@@ -232,6 +296,7 @@ def _parse_table(page, top: float, bottom: float):
     cols = [name for _, name in leaves]
 
     rows: List[Tuple[str, Dict[str, List[str]]]] = []
+    last_y = top
     for ln in lines[first:]:
         label = [w[4] for w in ln if w[0] < value_x - 2 and not is_num(w)]
         values = [w for w in ln if w[0] >= value_x - 2]
@@ -243,12 +308,13 @@ def _parse_table(page, top: float, bottom: float):
             rows.append((" ".join(label), {}))
         if not rows:
             continue
+        last_y = max(w[3] for w in ln)
         for w in values:
             owner = [lf for lf in leaves if lf[0] <= w[0] + 2] or leaves[:1]
             rows[-1][1].setdefault(owner[-1][1], []).append(w[4])
 
     parsed = [(lab, {c: _cell_text(v) for c, v in cells.items()}) for lab, cells in rows if cells]
-    return (cols, parsed) if parsed else None
+    return (cols, parsed, (top, last_y)) if parsed else None
 
 
 def _cell_text(tokens: List[str]) -> str:
@@ -260,13 +326,15 @@ def _cell_text(tokens: List[str]) -> str:
     return " ".join(parts)
 
 
-def pdf_tables(doc) -> List[Tuple[int, str, str]]:
-    """One sentence per table row and per table column, as (page, header, text).
+def pdf_tables(doc) -> Tuple[List[Tuple[int, str, str]], Dict[int, List[Tuple[float, float]]]]:
+    """One sentence per table row and per table column, as (page, header, text),
+    plus the y-span each parsed table occupies on its page (page index -> spans).
 
     Rows answer "what is X for the seed?"; columns answer "which part has the
     most X?" — the comparison questions users ask of a results table.
     """
     out: List[Tuple[int, str, str]] = []
+    spans: Dict[int, List[Tuple[float, float]]] = {}
     for page in doc:
         caps = []
         for b in page.get_text("blocks"):
@@ -283,7 +351,8 @@ def pdf_tables(doc) -> List[Tuple[int, str, str]]:
                 continue
             if not parsed:
                 continue
-            cols, rows = parsed
+            cols, rows, span = parsed
+            spans.setdefault(page.number, []).append(span)
             name = f"Table {num} ({title.rstrip('. ')})"
             for label, cells in rows:
                 body = "; ".join(f"{c} = {cells[c]}" for c in cols if c in cells)
@@ -292,7 +361,51 @@ def pdf_tables(doc) -> List[Tuple[int, str, str]]:
                 body = "; ".join(f"{lab} = {cells[c]}" for lab, cells in rows if c in cells)
                 if body:
                     out.append((page.number + 1, f"Table {num}, {c}", f"{name}. {c}: {body}."))
+        out.extend(_ruled_tables(page, spans.setdefault(page.number, [])))
+    return out, spans
+
+
+def _ruled_tables(page, spans: List[Tuple[float, float]]) -> List[Tuple[int, str, str]]:
+    """Tables drawn with ruling lines, via PyMuPDF's find_tables(). It finds
+    nothing in unruled layouts (the caption parser above handles those); tables
+    the caption parser already read are skipped. Appends the spans it reads."""
+    out: List[Tuple[int, str, str]] = []
+    try:
+        found = page.find_tables().tables
+    except Exception as exc:  # noqa: BLE001
+        log.warning("find_tables failed on page %s: %s", page.number + 1, exc)
+        return out
+    for n, tab in enumerate(found, start=1):
+        y0, y1 = tab.bbox[1], tab.bbox[3]
+        if any(top <= (y0 + y1) / 2 <= bottom for top, bottom in spans):
+            continue
+        rows = [[clean(c or "").replace("\n", " ") for c in r] for r in tab.extract()]
+        if len(rows) < 2 or len(rows[0]) < 2:
+            continue
+        header, name = rows[0], f"Table on page {page.number + 1}"
+        for r in rows[1:]:
+            body = "; ".join(f"{h} = {v}" for h, v in zip(header[1:], r[1:]) if h and v)
+            if r[0] and body:
+                out.append((page.number + 1, f"{name}, {r[0]}", f"{name}. {r[0]}: {body}."))
+        spans.append((y0, y1))
     return out
+
+
+def _page_prose(page, spans: List[Tuple[float, float]]) -> str:
+    """Page text with parsed table bodies removed.
+
+    Left in, a table's scattered cells ("± 0.06a 6.43 ± 0.21b ... Lysine 3.77")
+    fill the chunk around it, and a key results sentence sharing that chunk
+    stops matching any question. The tables are indexed separately as sentences.
+    """
+    if not spans:
+        return page.get_text("text")
+    keep = []
+    for b in page.get_text("blocks"):
+        mid = (b[1] + b[3]) / 2
+        if b[6] == 0 and not any(top <= mid <= bottom for top, bottom in spans):
+            keep.append(b[4])
+    return "\n".join(keep)
 
 
 def pdf_to_source(path: str, display_name: str) -> Tuple[Source, List[Chunk]]:
@@ -300,12 +413,12 @@ def pdf_to_source(path: str, display_name: str) -> Tuple[Source, List[Chunk]]:
     import fitz  # PyMuPDF
 
     doc = fitz.open(path)
+    tables, spans = pdf_tables(doc)
     pages = []
     for i, page in enumerate(doc):
-        txt = clean(page.get_text("text"))
+        txt = clean(_page_prose(page, spans.get(i, [])))
         if txt:
             pages.append(f"[page {i + 1}] {txt}")
-    tables = pdf_tables(doc)
     doc.close()
 
     body = "\n\n".join(pages)

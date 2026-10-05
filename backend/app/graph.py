@@ -140,12 +140,32 @@ def node_research(state: GraphState) -> GraphState:
     return state
 
 
+def _draft_context(store: EvidenceStore, state: GraphState) -> List:
+    """Evidence for the draft: the best passages for the question and for each
+    planner sub-question, taken round-robin.
+
+    One search with a two-part question ("strongest antioxidant activity AND
+    highest phenolic content") returns passages about whichever half dominates
+    the embedding; the other half's answer never reaches the draft.
+    """
+    k = settings.DRAFT_CONTEXT_CHUNKS
+    queries = [state["query"]] + [
+        s["question"] for s in state.get("plan", {}).get("sub_questions", []) if s.get("question")
+    ]
+    ranked = [store.search_diverse(q, k=k, per_domain=3) for q in queries]
+    out, seen = [], set()
+    for depth in range(k):
+        for lst in ranked:
+            if depth < len(lst) and lst[depth].chunk_id not in seen and len(out) < k:
+                seen.add(lst[depth].chunk_id)
+                out.append(lst[depth])
+    return out
+
+
 def node_draft(state: GraphState) -> GraphState:
     t0 = time.time()
     store = get_store(state["session_id"])
-    context = store.search_diverse(
-        state["query"], k=settings.DRAFT_CONTEXT_CHUNKS, per_domain=3
-    )
+    context = _draft_context(store, state)
     text, mapping = responder.draft(state["query"], state["plan"], context)
     state["draft"] = text
     state["marker_map"] = mapping

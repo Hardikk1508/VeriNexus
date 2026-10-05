@@ -45,8 +45,8 @@ def format_evidence(chunks: List[Chunk]) -> Tuple[str, Dict[str, Chunk]]:
     for i, c in enumerate(chunks, start=1):
         tag = f"E{i}"
         mapping[tag] = c
-        # A CHUNK_WORDS=220 chunk runs ~1400-1750 chars; a lower cap silently cut
-        # the tail of nearly every chunk, results sentences included.
+        # Chunks run up to CHUNK_CHARS (1000) plus one sentence; a cap below the
+        # chunk size silently cuts the tail, results sentences included.
         body = c.text if len(c.text) < 2000 else c.text[:2000] + "..."
         lines.append(f"[{tag}] {c.title} ({c.domain})\n{body}")
     return "\n\n".join(lines), mapping

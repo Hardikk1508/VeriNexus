@@ -119,9 +119,15 @@ A(c_j) = |D_j⁺| / max(|D_j|, 1)
 ```
 Q(c_j) = mean_{e : p_entail > θ_e}  auth(domain(e))
 ```
-`auth` is a tiered heuristic in `core/scoring.py`: peer-reviewed / .gov / .edu = 0.95,
-established reference & major press = 0.75, user-uploaded documents = 0.80 (the user
-vouched for them), unknown blogs/forums = 0.35.
+`auth` is a tiered heuristic in `core/scoring.py`, matched on whole domain labels:
+major peer-reviewed publishers, indexes & ML venues (arXiv, ScienceDirect, Springer,
+NCBI, ACL Anthology, NeurIPS, PMLR...) = 0.95; user-uploaded documents = 0.90 (the
+question is about them); .gov / .edu / .ac.* = 0.88; peer-reviewed publishers with
+more uneven review (MDPI, IOP, Frontiers) = 0.80; major press & reference = 0.75;
+Wikipedia & standards bodies = 0.65; self-posting repositories (academia.edu,
+ResearchGate) = 0.60; developer sites (GitHub, Stack Overflow) = 0.55; any other
+site = 0.50; social media, blogs & forums (Reddit, Quora, Medium) = 0.35; video
+(YouTube) = 0.30.
 
 **Contradiction** — the strongest opposing evidence found anywhere in the pool.
 ```

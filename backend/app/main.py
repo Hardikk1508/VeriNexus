@@ -15,6 +15,7 @@ import json
 import logging
 import os
 import tempfile
+import threading
 import uuid
 from typing import Any, Dict, List
 
@@ -41,6 +42,23 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+@app.on_event("startup")
+def _warm_up() -> None:
+    """Load the embedding model (and the local NLI model, if used) in the
+    background at boot, so the first research request doesn't pay for it.
+    A thread keeps the port answering health checks while models load."""
+    from app.agents import verifier
+
+    def run():
+        try:
+            verifier.warm_up()
+            log.info("models warmed up")
+        except Exception:  # noqa: BLE001
+            log.exception("model warm-up failed; models will load on first use")
+
+    threading.Thread(target=run, daemon=True).start()
+
 
 UPLOAD_DIR = os.path.join(tempfile.gettempdir(), "verinexus_uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)

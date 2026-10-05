@@ -347,7 +347,9 @@ function StatStrip({ claims, sources, resultConfidence }) {
   const tiles = [
     { cls: "s-sources", value: sources.length, decimals: 0, caption: "Sources found" },
     { cls: "s-claims", value: claims.length, decimals: 0, caption: "Claims checked" },
-    { cls: "s-confidence", value: avgConf * 100, decimals: 0, caption: "Avg. confidence", suffix: "%" },
+    // Plain mean over every claim, dropped ones included. Not the same number
+    // as the ring, which is the answer-level score — see the result head.
+    { cls: "s-confidence", value: avgConf * 100, decimals: 0, caption: "Avg. claim score", suffix: "%" },
     { cls: "s-verified", value: verifiedCount, decimals: 0, caption: "Fully verified" },
   ];
 
@@ -606,6 +608,12 @@ export default function App() {
               <div className="result-head">
                 <ConfidenceGauge value={result.confidence} band={result.band} conflicted={result.conflicted} />
                 <div>
+                  <div
+                    className="gauge-caption"
+                    title="Centrality-weighted mean of the claims kept in the answer, after penalties for conflicting or single-source evidence"
+                  >
+                    Answer confidence
+                  </div>
                   <Chip band={result.band} />
                   {result.needs_human_review && (
                     <div className="review-flag" style={{ marginTop: 6 }}>flagged for human review</div>

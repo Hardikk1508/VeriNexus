@@ -29,6 +29,11 @@ class Settings(BaseSettings):
     # Quora, Reddit) -0.07-0.13. Tavily's own score could not separate them:
     # junk scored 0.66, a relevant ScienceDirect paper 0.46.
     WEB_RELEVANCE_MIN: float = 0.30
+    # Never searched. Note this also hides Stack Overflow answers for programming
+    # questions; trim the list if VeriNexus is used for those.
+    WEB_EXCLUDE_DOMAINS: List[str] = [
+        "reddit.com", "stackoverflow.com", "quora.com", "pinterest.com",
+    ]
 
     # ---------------------------------------------------------------- storage
     MONGODB_URI: str = ""
@@ -49,8 +54,10 @@ class Settings(BaseSettings):
     LOCAL_NLI_MODEL: str = "MoritzLaurer/DeBERTa-v3-base-mnli"
 
     # ---------------------------------------------------------------- ingestion
-    CHUNK_WORDS: int = 220
-    CHUNK_OVERLAP: int = 40
+    # Chunks pack whole sentences up to CHUNK_CHARS; consecutive chunks share
+    # ~CHUNK_OVERLAP_CHARS of trailing sentences, so no sentence is cut in two.
+    CHUNK_CHARS: int = 1000
+    CHUNK_OVERLAP_CHARS: int = 200
 
     # ---------------------------------------------------------------- retrieval
     RRF_K: int = 60                    # ALGORITHM.md section 2
@@ -72,6 +79,13 @@ class Settings(BaseSettings):
 
     # ---------------------------------------------------------------- thresholds
     ENTAIL_THRESHOLD: float = 0.60     # theta_e
+    # NLI guards (verifier._guard). A passage can support a numeric claim only if
+    # it contains at least one of the claim's numbers; it can contradict a claim
+    # only if it is on the claim's topic. Measured claim/passage cosine: unrelated
+    # 0.10, genuine contradictions 0.55-0.65.
+    GUARD_MAX_ENTAIL_NO_NUMBER: float = 0.30
+    GUARD_MIN_TOPIC_SIM: float = 0.40
+    GUARD_MAX_CONTRA_OFF_TOPIC: float = 0.30
     REVIEW_THRESHOLD: float = 0.55     # tau_r, below this the run goes to a human
 
     BAND_VERIFIED: float = 0.75

@@ -43,14 +43,23 @@ def verdict(domain, entail, contra, authority=0.8, chunk_id="c1"):
         ("medium.com", 0.35),
         ("some-random-site.xyz", 0.50),
         ("", 0.35),
+        ("en.wikipedia.org", 0.65),
+        ("mdpi.com", 0.80),
+        ("iopscience.iop.org", 0.80),
+        ("proceedings.neurips.cc", 0.95),
+        ("proceedings.mlr.press", 0.95),
+        ("youtube.com", 0.30),
+        ("academia.edu", 0.60),
+        ("blog.box.com", 0.50),  # not "x.com"
+        ("foo.blogspot.com", 0.35),
     ],
 )
 def test_authority_tiers(domain, expected):
     assert scoring.source_authority(domain) == expected
 
 
-def test_uploads_are_trusted_but_not_peer_reviewed():
-    assert scoring.source_authority("localfile", kind="upload") == 0.80
+def test_uploads_rank_below_only_top_peer_review():
+    assert scoring.source_authority("localfile", kind="upload") == 0.90
 
 
 def test_domain_of_strips_www():

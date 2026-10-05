@@ -20,6 +20,9 @@ _AUTHORITY_TIERS: List[Tuple[float, Tuple[str, ...]]] = [
             "ieee.org", "acm.org", "pubmed.ncbi.nlm.nih.gov", "ncbi.nlm.nih.gov",
             "nih.gov", "who.int", "jstor.org", "plos.org", "cell.com", "bmj.com",
             "thelancet.com", "aclanthology.org", "openreview.net",
+            "neurips.cc", "mlr.press", "icml.cc", "iclr.cc", "aaai.org", "usenix.org",
+            "wiley.com", "tandfonline.com", "acs.org", "rsc.org", "oup.com",
+            "cambridge.org", "biomedcentral.com", "sagepub.com",
         ),
     ),
     (
@@ -28,6 +31,13 @@ _AUTHORITY_TIERS: List[Tuple[float, Tuple[str, ...]]] = [
             ".gov", ".gov.in", ".gov.uk", ".edu", ".ac.in", ".ac.uk",
             "europa.eu", "un.org", "worldbank.org", "oecd.org", "imf.org",
             "rbi.org.in", "niti.gov.in",
+        ),
+    ),
+    (
+        0.80,
+        (
+            # peer-reviewed, but with more uneven review than the top tier
+            "mdpi.com", "iop.org", "frontiersin.org", "hindawi.com", "peerj.com",
         ),
     ),
     (
@@ -54,10 +64,17 @@ _AUTHORITY_TIERS: List[Tuple[float, Tuple[str, ...]]] = [
     ),
 ]
 
+# Anyone can upload to these, so a ".edu" suffix or an academic look says nothing
+# about review. Checked before the tiers (academia.edu would otherwise match ".edu").
+_SELF_POSTED = ("academia.edu", "researchgate.net")
+
 _LOW_TRUST = (
     "medium.com", "quora.com", "reddit.com", "blogspot.", "wordpress.com",
     "substack.com", "pinterest.", "facebook.com", "x.com", "twitter.com",
 )
+
+# Video: an unreviewed talk is weaker evidence than an unreviewed blog post.
+_VIDEO = ("youtube.com", "youtu.be", "tiktok.com", "vimeo.com")
 
 
 def domain_of(url: str) -> str:
@@ -68,21 +85,36 @@ def domain_of(url: str) -> str:
     return host[4:] if host.startswith("www.") else (host or "unknown")
 
 
+def _domain_matches(d: str, p: str) -> bool:
+    """Match on whole domain labels, not substrings: "x.com" must not match
+    blog.box.com, and ".edu" must only match a real .edu suffix."""
+    if p.startswith("."):
+        return d.endswith(p)
+    if p.endswith("."):  # "blogspot." / "pinterest." — any TLD
+        return d.startswith(p) or f".{p}" in d
+    return d == p or d.endswith("." + p)
+
+
 def source_authority(domain: str, kind: str = "web") -> float:
     """Heuristic source-quality prior in [0, 1].
 
-    Uploaded documents get 0.80: the user explicitly vouched for them, but they are
-    still not peer-reviewed literature.
+    Uploaded documents get 0.90: the user attached them because the question is
+    about them, which outranks any web source's general standing except the top
+    peer-reviewed tier.
     """
     if kind == "upload":
-        return 0.80
+        return 0.90
     d = (domain or "").lower()
     if not d or d == "unknown":
         return 0.35
+    if any(_domain_matches(d, p) for p in _SELF_POSTED):
+        return 0.60
     for score, patterns in _AUTHORITY_TIERS:
-        if any(p in d for p in patterns):
+        if any(_domain_matches(d, p) for p in patterns):
             return score
-    if any(p in d for p in _LOW_TRUST):
+    if any(_domain_matches(d, p) for p in _VIDEO):
+        return 0.30
+    if any(_domain_matches(d, p) for p in _LOW_TRUST):
         return 0.35
     return 0.50
 
