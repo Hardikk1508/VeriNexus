@@ -190,7 +190,9 @@ _CACHE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file
 def _cache_key(query: str, uploads: List[Dict[str, str]]) -> str:
     import hashlib
 
-    h = hashlib.sha1(" ".join(query.lower().split()).encode())
+    # Case, spacing and surrounding quotes don't make a different question.
+    norm = " ".join(query.lower().split()).strip("\"'“”‘’ ")
+    h = hashlib.sha1(norm.encode())
     for u in sorted(uploads, key=lambda u: u.get("name", "")):
         try:
             with open(u["path"], "rb") as fh:
