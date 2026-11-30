@@ -5,6 +5,7 @@ numbers - which are precisely the tokens a verification step must check. Hence t
 """
 
 import logging
+import os
 import re
 import threading
 from collections import OrderedDict
@@ -30,27 +31,67 @@ class _OnnxEmbedder:
     sentence-transformers, without importing torch. torch alone pushed the
     process past Render's 512MB free-tier limit, which killed the server
     mid-"research" and surfaced in the UI as a bare "Stream failed".
+
+    Chroma downloads the model; we run it ourselves, with two changes that cut
+    CPU 4-8x on the same vectors (Render's free tier has 0.1 of a CPU):
+    - One ONNX thread, no spin-waiting. By default ONNX starts a thread per
+      visible core and spins them between runs, burning a small CPU quota.
+    - Pad each batch to its longest text. Chroma pads every text to 256 tokens,
+      so a 20-token evidence sentence cost as much as a full page chunk.
+    Masked mean pooling ignores padding, so vectors match Chroma's to ~1e-7.
     """
 
     def __init__(self):
+        import onnxruntime as ort
         from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+        from tokenizers import Tokenizer
 
-        self._fn = ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])
-        # Fetch the model (~80 MB on a fresh disk) here, inside embedder()'s lock,
-        # so concurrent first callers wait for one download instead of racing.
-        self._fn(["warm up"])
+        fn = ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])
+        # Render starts every deploy on an empty disk, so fetch the model (~80 MB)
+        # if it's missing. This runs inside embedder()'s lock, so concurrent first
+        # callers wait for one download instead of racing. The download step is
+        # private; the public call also works but briefly loads a second model.
+        if hasattr(fn, "_download_model_if_not_exists"):
+            fn._download_model_if_not_exists()
+        else:
+            fn(["warm up"])
+        folder = os.path.join(fn.DOWNLOAD_PATH, fn.EXTRACTED_FOLDER_NAME)
+
+        self._tok = Tokenizer.from_file(os.path.join(folder, "tokenizer.json"))
+        self._tok.enable_truncation(max_length=256)  # as sentence-transformers
+        self._tok.enable_padding(pad_id=0, pad_token="[PAD]")  # to batch's longest
+
+        opts = ort.SessionOptions()
+        opts.intra_op_num_threads = 1
+        opts.inter_op_num_threads = 1
+        opts.add_session_config_entry("session.intra_op.allow_spinning", "0")
+        opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
+        opts.log_severity_level = 3
+        self._sess = ort.InferenceSession(
+            os.path.join(folder, "model.onnx"),
+            sess_options=opts,
+            providers=["CPUExecutionProvider"],
+        )
 
     def encode(self, texts: List[str], **_):
         import numpy as np
 
-        # Small batches bound peak activation memory; the output is already
-        # L2-normalised, matching normalize_embeddings=True. Use the public call,
-        # not _forward: only the public call downloads a missing model, and
-        # Render starts every deploy on an empty disk.
+        # Small batches bound peak activation memory. Output is L2-normalised,
+        # matching normalize_embeddings=True.
         out = []
         for i in range(0, len(texts), 8):
-            out.extend(self._fn(texts[i : i + 8]))
-        return np.asarray(out, dtype=np.float32)
+            enc = self._tok.encode_batch(texts[i : i + 8])
+            ids = np.array([e.ids for e in enc], dtype=np.int64)
+            mask = np.array([e.attention_mask for e in enc], dtype=np.int64)
+            hidden = self._sess.run(
+                None,
+                {"input_ids": ids, "attention_mask": mask, "token_type_ids": np.zeros_like(ids)},
+            )[0]
+            vec = (hidden * mask[..., None]).sum(1) / np.clip(mask.sum(1, keepdims=True), 1e-9, None)
+            out.append(vec / np.maximum(np.linalg.norm(vec, axis=1, keepdims=True), 1e-12))
+        if not out:
+            return np.zeros((0, 384), dtype=np.float32)
+        return np.concatenate(out).astype(np.float32)
 
 
 def embedder():

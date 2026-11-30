@@ -167,11 +167,6 @@ def web_search(
     seen_urls: Dict[str, Source] = {}
     all_chunks: List[Chunk] = []
     cli = tavily()
-    qvec = None
-    if question:
-        from app.core.retrieval import embedder
-
-        qvec = embedder().encode([question])[0]
 
     if question:
         queries = [anchor_query(q, question) for q in queries]
@@ -198,49 +193,58 @@ def web_search(
     # Words a passage must share with the question/queries to be worth embedding.
     want = {t for t in _tokens(" ".join([question] + queries)) if len(t) > 3 and t not in _QUERY_STOP}
 
+    # Collect the candidates first, so the relevance check embeds the question and
+    # every snippet in one call rather than one model run per result.
+    items = []
     for q, res in responses:
         for item in res.get("results", []):
             url = item.get("url") or ""
-            if not url or url in seen_urls:
+            if not url or any(url == it[2] for it in items):
                 continue
-            body = item.get("raw_content") or item.get("content") or ""
-            body = clean(body)
+            body = clean(item.get("raw_content") or item.get("content") or "")
             if len(body.split()) < 40:
                 continue
-            if qvec is not None:
-                snippet = f"{item.get('title') or ''} {item.get('content') or ''}"
-                rel = float(qvec @ embedder().encode([snippet])[0])
-                if rel < settings.WEB_RELEVANCE_MIN:
-                    log.info("dropped off-topic result %.2f %s (query %r)", rel, url, q)
-                    continue
+            items.append((q, item, url, body))
 
-            dom = domain_of(url)
-            src = Source(
-                source_id=f"S{_hash(url)}",
-                title=clean(item.get("title") or dom)[:200],
-                url=url,
-                domain=dom,
-                kind="web",
-                authority=source_authority(dom, "web"),
-            )
-            # cap very long pages so one source cannot dominate the pool
-            words = body.split()
-            if len(words) > 4000:
-                body = " ".join(words[:4000])
+    rels = [1.0] * len(items)
+    if question and items:
+        from app.core.retrieval import embedder
 
-            ch = chunk_text(body, src)
-            if not ch:
-                continue
-            # Embedding is the slowest step (~30 chunks/s on CPU) and a full page
-            # is 20-30 chunks, most of them navigation, footers and side topics.
-            # Keep the page's chunks that share the most words with the question.
-            if len(ch) > settings.WEB_CHUNKS_PER_PAGE:
-                ranked = sorted(ch, key=lambda c: -len(want & set(_tokens(c.text))))
-                keep = {c.chunk_id for c in ranked[: settings.WEB_CHUNKS_PER_PAGE]}
-                ch = [c for c in ch if c.chunk_id in keep]
-            src.chunk_count = len(ch)
-            seen_urls[url] = src
-            all_chunks.extend(ch)
+        snippets = [f"{it.get('title') or ''} {it.get('content') or ''}" for _, it, _, _ in items]
+        vecs = embedder().encode([question] + snippets)
+        rels = [float(vecs[0] @ v) for v in vecs[1:]]
+
+    for (q, item, url, body), rel in zip(items, rels):
+        if rel < settings.WEB_RELEVANCE_MIN:
+            log.info("dropped off-topic result %.2f %s (query %r)", rel, url, q)
+            continue
+        dom = domain_of(url)
+        src = Source(
+            source_id=f"S{_hash(url)}",
+            title=clean(item.get("title") or dom)[:200],
+            url=url,
+            domain=dom,
+            kind="web",
+            authority=source_authority(dom, "web"),
+        )
+        # cap very long pages so one source cannot dominate the pool
+        words = body.split()
+        if len(words) > 4000:
+            body = " ".join(words[:4000])
+
+        ch = chunk_text(body, src)
+        if not ch:
+            continue
+        # Embedding is the slowest step (~30 chunks/s on CPU) and a full page
+        # is 20-30 chunks, most of them navigation, footers and side topics.
+        # Keep the page's chunks that share the most words with the question.
+        if len(ch) > settings.WEB_CHUNKS_PER_PAGE:
+            ranked = sorted(ch, key=lambda c: -len(want & set(_tokens(c.text))))
+            keep = {c.chunk_id for c in ranked[: settings.WEB_CHUNKS_PER_PAGE]}
+            ch = [c for c in ch if c.chunk_id in keep]
+        src.chunk_count = len(ch)
+        seen_urls[url] = src
+        all_chunks.extend(ch)
 
     return list(seen_urls.values()), all_chunks
 
