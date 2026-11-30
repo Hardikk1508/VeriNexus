@@ -14,6 +14,7 @@ The scoring core is specified in [`docs/ALGORITHM.md`](docs/ALGORITHM.md).
 
 ```
 verinexus/
+├── render.yaml               # Render Blueprint for the backend
 ├── docs/
 │   └── ALGORITHM.md          # CEVS derivation — the formal spec
 ├── backend/
@@ -22,29 +23,41 @@ verinexus/
 │   │   ├── schemas.py        # Chunk, Source, Claim, EvidenceVerdict, API models
 │   │   ├── graph.py          # LangGraph state machine wiring the agents
 │   │   ├── audit.py          # per-step audit trail (MongoDB, optional)
-│   │   ├── main.py           # FastAPI routes incl. SSE streaming
+│   │   ├── main.py           # FastAPI routes incl. SSE streaming, result cache
 │   │   ├── core/
-│   │   │   ├── ingest.py     # PDF parsing, chunking, Tavily web search
-│   │   │   ├── llm.py        # Groq client, retry/backoff, safe JSON parsing
+│   │   │   ├── auth.py       # Firebase ID-token check (optional)
+│   │   │   ├── ingest.py     # PDF text + tables, chunking, Tavily web search
+│   │   │   ├── llm.py        # Groq client, retry/backoff, model fallback, JSON parsing
 │   │   │   ├── retrieval.py  # dense + BM25 + Reciprocal Rank Fusion
 │   │   │   └── scoring.py    # CEVS — pure, I/O-free, fully unit-tested
 │   │   └── agents/
 │   │       ├── planner.py    # question → sub-questions
 │   │       ├── researcher.py # sub-questions → evidence pool
-│   │       ├── verifier.py   # NLI entailment per (claim, evidence) pair
+│   │       ├── verifier.py   # NLI entailment per (claim, evidence) pair, guards
 │   │       └── responder.py  # draft, decompose, finalise
-│   ├── tests/test_scoring.py # 35 tests, no keys or network needed
-│   ├── scripts/smoke_test.py # end-to-end check against a running server
+│   ├── tests/
+│   │   ├── test_scoring.py       # CEVS maths
+│   │   └── test_verification.py  # NLI guards, chunking, meta-claim filter
+│   ├── scripts/
+│   │   ├── smoke_test.py     # end-to-end check against a running server
+│   │   └── eval_fever.py     # checker accuracy on FEVER (see Evaluation)
+│   ├── eval/
+│   │   └── fever_predictions.json  # the 2,001-claim sample with predictions
 │   ├── requirements.txt
+│   ├── requirements-local-nli.txt  # adds torch + transformers for NLI_BACKEND=local
 │   └── .env.example
 └── frontend/
     ├── src/
     │   ├── App.jsx           # query box, live pipeline, claim chips
-    │   ├── api.js            # REST + SSE client
+    │   ├── AuthPage.jsx      # email/password and Google sign-in
+    │   ├── Backdrop.jsx      # animated background shared by both pages
+    │   ├── firebase.js       # Firebase web config (optional)
+    │   ├── api.js            # REST + SSE client, attaches the ID token
     │   ├── main.jsx
     │   └── index.css
     ├── index.html
     ├── vite.config.js        # proxies /api → localhost:8000 in dev
+    ├── .env.example
     └── package.json
 ```
 
@@ -74,9 +87,23 @@ Open `.env` and set at minimum:
 GROQ_API_KEY=gsk_...
 ```
 
-`TAVILY_API_KEY` unlocks web evidence; without it, research runs on uploaded
-documents only. `MONGODB_URI` enables the persistent audit trail; without it the
-server still runs and `/api/health` reports what is missing.
+Everything else is optional, and the server runs without it:
+
+| Key | What it turns on | Without it |
+|---|---|---|
+| `TAVILY_API_KEY` | web evidence | research runs on uploaded documents only |
+| `MONGODB_URI` | persistent audit trail, `/api/runs` | runs are not stored |
+| `FIREBASE_SERVICE_ACCOUNT_JSON` | sign-in required on every route except `/api/health` | every request is treated as anonymous |
+| `NLI_BACKEND=local` | in-process DeBERTa checker instead of Groq | Groq judges entailment (`llm`, the default) |
+
+`/api/health` reports which of these are set. `NLI_BACKEND=local` also needs
+`pip install -r requirements-local-nli.txt` (torch + transformers, about 500 MB).
+
+Finished runs are cached in `data/result_cache/`, keyed by the question and the
+contents of any attached files. Case, spacing and surrounding quotes are ignored.
+Asking the same question again returns the stored answer with no LLM calls. Runs
+where any claim could not be checked are not cached. Set `RESULT_CACHE=false` to
+turn this off.
 
 Run it:
 
@@ -97,6 +124,12 @@ npm run dev
 Open http://localhost:5173. Vite proxies `/api` to the backend, so SSE and CORS
 both work without extra configuration.
 
+Sign-in is off unless you configure Firebase. To turn it on, copy
+`frontend/.env.example` to `frontend/.env` and fill in the `VITE_FIREBASE_*` values
+from Firebase Console → Project Settings → General → Your apps. These are public
+web-app values. The real check is the backend verifying each ID token, so set
+`FIREBASE_SERVICE_ACCOUNT_JSON` in `backend/.env` for the same project.
+
 ### Recommended VS Code extensions
 
 - **Python** + **Pylance** — set the interpreter to `backend/.venv`
@@ -112,11 +145,14 @@ Before wiring anything new, confirm the core works:
 
 ```bash
 cd backend
-pytest                       # 35 tests, runs in well under a second
+pytest                       # 54 tests
 ```
 
-These cover the scoring maths only — no API keys, no models, no network. If they
-pass, `config.py` and `scoring.py` agree with each other.
+`test_scoring.py` (44 tests) checks that `config.py` and `scoring.py` agree.
+`test_verification.py` (10 tests) covers the NLI guards, sentence-preserving
+chunking and the meta-claim filter. None of them need API keys or network.
+`test_local_nli_sanity` runs the DeBERTa checker only when torch, transformers and
+the model are already installed and cached locally. Otherwise it is skipped.
 
 With the server running:
 
@@ -125,7 +161,8 @@ python scripts/smoke_test.py
 ```
 
 This checks `/api/health`, then streams a full research run and prints each
-pipeline stage as it completes.
+pipeline stage as it completes. It sends no auth token, so run it against a
+server with `FIREBASE_SERVICE_ACCOUNT_JSON` unset.
 
 ---
 
@@ -140,6 +177,11 @@ pipeline stage as it completes.
 | `GET` | `/api/runs` | recent runs from the audit trail |
 | `GET` | `/api/runs/{session_id}` | one run in full, replayable |
 | `POST` | `/api/runs/{session_id}/review` | record a human review decision |
+
+When Firebase auth is on, every route except `/api/health` needs
+`Authorization: Bearer <Firebase ID token>`. `/api/research/stream` takes the
+token as a `token` query parameter instead, because the browser's `EventSource`
+cannot send headers.
 
 ---
 
@@ -169,21 +211,73 @@ contradiction should outweigh a second agreeing source.
 | 0.30 – 0.55 | `WEAK` | hedge the wording |
 | < 0.30 | `UNSUPPORTED` | drop from the answer |
 
-Separately, `X > 0.5` **and** `S > 0.5` marks the claim `CONFLICTED`. Conflicted
+Separately, `X ≥ 0.5` **and** `S ≥ 0.5` marks the claim `CONFLICTED`. Conflicted
 claims are always kept and surfaced — never silently resolved.
 
-Answers below `REVIEW_THRESHOLD` (0.55) are flagged for human review.
+The answer's overall confidence is the centrality-weighted mean over the claims
+it keeps. That mean is multiplied by 0.85 if any claim is conflicted, and by 0.80
+if the evidence comes from fewer than two distinct domains. Answers below
+`REVIEW_THRESHOLD` (0.55) are flagged for human review.
+
+---
+
+## Evaluation
+
+`scripts/eval_fever.py` measures the claim checker on its own, using 2,001 FEVER
+claims (667 per label) from the validation split of `copenlu/fever_gold_evidence`.
+Premise = gold evidence sentences, hypothesis = claim. Run from `backend/`:
+
+```bash
+python scripts/eval_fever.py sample  eval/fever_predictions.json        # needs pyarrow
+python scripts/eval_fever.py deberta eval/fever_predictions.json        # needs requirements-local-nli.txt
+python scripts/eval_fever.py llm     eval/fever_predictions.json [N]    # gpt-oss-20b, first N claims (default 999)
+python scripts/eval_fever.py report  eval/fever_predictions.json
+```
+
+Each step writes its predictions back into the JSON file. `llm` judges claims in
+label-balanced order and skips ones already judged. If Groq's daily token limit
+runs out, it saves its progress and exits, so you can re-run it later to continue
+or to raise `N`.
+
+Current results in `eval/fever_predictions.json`:
+
+| Checker | Claims | Accuracy | Macro-F1 | F1 SUP / REF / NEI |
+|---|---|---|---|---|
+| DeBERTa-v3-base-mnli (local) | 2,001 | 78.2 | 77.2 | 91.1 / 77.8 / 62.7 |
+| DeBERTa, same 999 as the LLM | 999 | 78.2 | 77.2 | 91.0 / 78.0 / 62.7 |
+| gpt-oss-20b (VeriNexus prompt) | 999 | 84.1 | 84.1 | 91.3 / 83.8 / 77.1 |
+
+DeBERTa's main error is labelling NOT ENOUGH INFO claims as REFUTES (282 of 667).
+
+---
+
+## Deployment
+
+**Backend on Render.** `render.yaml` is a Blueprint for a free-tier web service
+rooted at `backend/`. In the Render dashboard, set the secrets it marks
+`sync: false`: `GROQ_API_KEY`, `TAVILY_API_KEY`, `MONGODB_URI` and
+`FIREBASE_SERVICE_ACCOUNT_JSON`. Paste the service-account JSON as one line, or
+base64-encode it. The Blueprint keeps `NLI_BACKEND=llm`, because torch does not fit
+in the free tier's 512 MB. It also uses lighter settings (3 sub-questions, 3
+results per query, no repair round) to suit the shared CPU.
+
+**Frontend on Vercel.** Set the project root to `frontend/`. Set `VITE_API_BASE` to
+the Render URL, and set the `VITE_FIREBASE_*` values. The frontend's domain must be
+in the backend's `CORS_ORIGINS`.
 
 ---
 
 ## Notes
 
-- Chunking uses word windows rather than sentence splitting: verification needs
-  chunks long enough to carry a full premise, and sentence splitters fragment
-  numeric and tabular content badly.
+- Chunking packs whole sentences into chunks of about 1,000 characters
+  (`CHUNK_CHARS`), with neighbouring chunks sharing about 200 characters of
+  trailing sentences. A key sentence is never split across two chunks. Over-long
+  "sentences" such as menus or unpunctuated runs are cut on word boundaries. PDF
+  tables are indexed separately, one sentence per row and per column, so numbers
+  stay attached to their headers.
 - Retrieval fuses dense and BM25 rankings with RRF (`k = 60`) because cosine and
   BM25 scores live on incomparable scales; RRF only needs ranks.
 - NLI is directional. `premise = evidence`, `hypothesis = claim`. Getting this
   backwards is the most common bug in claim-verification systems.
 - The repair loop is bounded at `MAX_REPAIR_ROUNDS = 2`, guaranteeing termination
-  at worst after three draft passes.
+  at worst after three draft passes. The Render Blueprint sets it to 0.
