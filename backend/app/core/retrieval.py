@@ -36,15 +36,20 @@ class _OnnxEmbedder:
         from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
 
         self._fn = ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])
+        # Fetch the model (~80 MB on a fresh disk) here, inside embedder()'s lock,
+        # so concurrent first callers wait for one download instead of racing.
+        self._fn(["warm up"])
 
     def encode(self, texts: List[str], **_):
         import numpy as np
 
         # Small batches bound peak activation memory; the output is already
-        # L2-normalised, matching normalize_embeddings=True.
+        # L2-normalised, matching normalize_embeddings=True. Use the public call,
+        # not _forward: only the public call downloads a missing model, and
+        # Render starts every deploy on an empty disk.
         out = []
         for i in range(0, len(texts), 8):
-            out.extend(self._fn._forward(texts[i : i + 8], batch_size=8))
+            out.extend(self._fn(texts[i : i + 8]))
         return np.asarray(out, dtype=np.float32)
 
 
