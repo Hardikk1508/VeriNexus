@@ -52,6 +52,12 @@ def _limited_for(msg: str) -> float:
     return h * 3600 + mins * 60 + secs
 
 
+# How long one call may spend waiting out short per-minute limits. Groq's
+# per-minute budgets refill within seconds; giving up after a few model
+# switches failed a run whose three models were each limited for 3-25 s.
+RATE_LIMIT_PATIENCE = 60.0
+
+
 def _chain(model: Optional[str]) -> List[str]:
     chain = [model or settings.GROQ_MODEL, settings.GROQ_FAST_MODEL, *settings.GROQ_FALLBACK_MODELS]
     return list(dict.fromkeys(m for m in chain if m))
@@ -69,17 +75,23 @@ def chat(
 
     A rate-limited model (429, per-minute or per-day) is put on cooldown and the
     next model is tried at once; only when every model is limited do we sleep.
+    Rate limits don't count against `retries` (other errors do): short ones are
+    waited out for up to RATE_LIMIT_PATIENCE seconds in all.
     """
     chain = _chain(model)
     last_err: Optional[Exception] = None
+    deadline = time.time() + RATE_LIMIT_PATIENCE
+    attempt = 0
 
-    for attempt in range(retries):
+    while attempt < retries:
         now = time.time()
+        if now > deadline:
+            break
         ready = [m for m in chain if _cooldown.get(m, 0) <= now]
         if not ready:
             soonest = min(chain, key=lambda m: _cooldown[m])
             wait = _cooldown[soonest] - now
-            if wait > 20:
+            if wait > 20 or now + wait > deadline:
                 # every model is out for a while; fail now, not in minutes
                 log.warning("all models rate-limited (%s); last error: %s", ", ".join(chain), last_err)
                 when = f"{wait:.0f} seconds" if wait < 120 else f"{wait / 60:.0f} minutes"
@@ -121,18 +133,19 @@ def chat(
             last_err = exc
             msg = str(exc).lower()
             if "429" in msg or "rate limit" in msg:
-                _cooldown[use_model] = time.time() + _limited_for(msg)
+                _cooldown[use_model] = time.time() + max(1.0, _limited_for(msg))
                 log.warning("groq %s rate-limited for %.0fs; switching model", use_model, _limited_for(msg))
                 continue
-            if not any(t in msg for t in _RETRYABLE) and attempt >= 1:
+            attempt += 1
+            if not any(t in msg for t in _RETRYABLE) and attempt >= 2:
                 break
-            if attempt == retries - 1:
+            if attempt == retries:
                 break
-            delay = min(1.5 * (2**attempt) + random.random(), 20.0)
-            log.warning("groq retry %s/%s in %.1fs: %s", attempt + 1, retries, delay, exc)
+            delay = min(1.5 * (2 ** (attempt - 1)) + random.random(), 20.0)
+            log.warning("groq retry %s/%s in %.1fs: %s", attempt, retries, delay, exc)
             time.sleep(delay)
 
-    raise LLMError(f"Groq call failed after {retries} attempts: {last_err}")
+    raise LLMError(f"Groq call failed after {attempt} attempts: {last_err}")
 
 
 _OBJ_RE = re.compile(r"\{.*\}", re.S)
