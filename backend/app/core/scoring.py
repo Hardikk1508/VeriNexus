@@ -45,13 +45,14 @@ _AUTHORITY_TIERS: List[Tuple[float, Tuple[str, ...]]] = [
         (
             "reuters.com", "apnews.com", "bbc.com", "bbc.co.uk", "ft.com",
             "economist.com", "nytimes.com", "wsj.com", "thehindu.com",
-            "indianexpress.com", "britannica.com", "nasa.gov", "esa.int",
+            # nasa.gov needs no entry: the .gov rule above already gives it 0.88
+            "indianexpress.com", "britannica.com", "esa.int",
         ),
     ),
     (
         0.65,
         (
-            "wikipedia.org", "stanford.edu", "mit.edu", "docs.python.org",
+            "wikipedia.org", "docs.python.org",
             "developer.mozilla.org", "ietf.org", "w3.org", "iso.org",
         ),
     ),

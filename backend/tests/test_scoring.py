@@ -52,10 +52,22 @@ def verdict(domain, entail, contra, authority=0.8, chunk_id="c1"):
         ("academia.edu", 0.60),
         ("blog.box.com", 0.50),  # not "x.com"
         ("foo.blogspot.com", 0.35),
+        ("science.nasa.gov", 0.88),  # .gov, as ALGORITHM.md specifies
+        ("mit.edu", 0.88),
+        ("esa.int", 0.75),
     ],
 )
 def test_authority_tiers(domain, expected):
     assert scoring.source_authority(domain) == expected
+
+
+def test_every_listed_domain_gets_its_own_tier():
+    """A domain listed in a tier but caught first by an earlier rule (nasa.gov
+    under .gov did this) is dead code that misstates the scoring."""
+    for score, patterns in scoring._AUTHORITY_TIERS:
+        for p in patterns:
+            if not p.startswith(".") and not p.endswith("."):
+                assert scoring.source_authority(p) == score, p
 
 
 def test_uploads_rank_below_only_top_peer_review():
