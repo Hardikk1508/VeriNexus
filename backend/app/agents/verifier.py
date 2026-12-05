@@ -34,6 +34,12 @@ For every evidence item, choose exactly one label:
 "Related to the same subject" is neutral, not entailment. Absence of evidence is
 neutral, never contradiction.
 
+A measurement from a different study, sample, variety, method or unit ("reported by
+Ghosh and Rana", "in another study", "leaf samples U1-U7", ug/ml against mg/g) does
+not contradict a claim about another measurement: measured values legitimately
+differ between studies. That is neutral. Contradiction needs the same quantity of
+the same thing, as reported by the same source the claim describes.
+
 Lists matched by position ("flesh, peel and seed were 302.94, 1337.87 and 1090.07 ppm",
 "respectively", "as follows"): pair each item with its value by position before
 judging. A claim that gives an item another item's value contradicts the evidence.
@@ -60,9 +66,23 @@ Judge every evidence item. Return the JSON."""
 
 # ------------------------------------------------------------------ evidence focus
 
-# Sentence boundary: punctuation, whitespace, then something that starts a sentence.
-_SENT_SPLIT = re.compile(r"(?<=[.!?])\s+(?=[A-Z0-9\[(])")
+# Sentence boundary: punctuation, whitespace, then something that starts a
+# sentence; not after an abbreviation. Splitting "(Fig. 1a) was found..." at
+# "Fig." made a value sentence one step too far to be judged.
+_SENT_SPLIT = re.compile(
+    r"(?<=[.!?])"
+    r"(?<!\bFig\.)(?<!\bFigs\.)(?<!\bfig\.)(?<!\bEq\.)(?<!\bEqs\.)(?<!\bal\.)"
+    r"(?<!\bNo\.)(?<!\bvs\.)(?<!\bRef\.)(?<!\bRefs\.)(?<!\bca\.)(?<!\bcf\.)"
+    r"(?<!\bTab\.)(?<!\bVol\.)(?<!\bpp\.)"
+    r"\s+(?=[A-Z0-9\[(])"
+)
+# How much a sentence quoting one of the claim's figures is preferred over a
+# merely similar one: "The highest amount of TPC was observed in the flower
+# (46.81 mg GAE/g)" is the one to judge, though "The total phenolic content
+# was found to differ" shares more words with the claim.
+_NUMBER_BONUS = 0.15
 _FOCUS_WINDOWS = 2
+_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 
 
 def _focus(claim: str, chunks: List[Chunk]):
@@ -92,6 +112,7 @@ def _focus(claim: str, chunks: List[Chunk]):
     flat = [s for c in chunks for s in sents[c.chunk_id]]
     sent_vecs = embed_cached(flat)
 
+    figures = {n for n in _NUM_RE.findall(claim) if "." in n or len(n) > 2}
     focus: Dict[str, List] = {}
     chunk_sim: Dict[str, float] = {}
     i = 0
@@ -99,7 +120,11 @@ def _focus(claim: str, chunks: List[Chunk]):
         ss = sents[c.chunk_id]
         sims = [float(claim_vec @ v) for v in sent_vecs[i : i + len(ss)]]
         i += len(ss)
-        top = sorted(range(len(ss)), key=lambda j: -sims[j])[:_FOCUS_WINDOWS]
+        rank = [
+            sims[j] + (_NUMBER_BONUS if figures & set(_NUM_RE.findall(ss[j])) else 0.0)
+            for j in range(len(ss))
+        ]
+        top = sorted(range(len(ss)), key=lambda j: -rank[j])[:_FOCUS_WINDOWS]
         focus[c.chunk_id] = [(" ".join(ss[j : j + 2]), sims[j]) for j in top]
         chunk_sim[c.chunk_id] = float(claim_vec @ cv)
     return claim_vec, focus, chunk_sim
@@ -263,7 +288,6 @@ def _nli_llm(
 
 # ------------------------------------------------------------------ guards
 
-_NUM_RE = re.compile(r"\d+(?:\.\d+)?")
 
 
 def _guard(claim: str, chunks: List[Chunk], probs: Dict[str, Dict], chunk_sim: Dict[str, float]) -> None:

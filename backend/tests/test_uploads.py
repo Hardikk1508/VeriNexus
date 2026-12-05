@@ -141,3 +141,38 @@ def test_uploads_stay_attached_after_a_run(client, monkeypatch, tmp_path):
     )
     assert "event: done" in r.text
     assert len(main._SESSION_UPLOADS[sid]) == 1  # still there for the next question
+
+
+
+def _table_chunk(cid, header, text):
+    from app.schemas import Chunk
+
+    return Chunk(chunk_id=cid, text=text, source_id="U3", title=f"p.pdf · {header}",
+                 url="upload://p.pdf", domain="upload/p.pdf", kind="upload", offset=-1)
+
+
+def test_table_rows_get_a_seat_only_if_they_hold_what_is_asked():
+    from app.core.retrieval import _header_matches
+
+    chunks = [
+        _table_chunk("nutrition-row", "Flower", "Table 1 (Nutrition). Flower: Moisture = 83.62; Protein Wet basis = 2.02"),
+        _table_chunk("minerals-row", "Flower", "Table 2 (Minerals). Flower: Sodium = 32.81; Iron = 0.64"),
+        _table_chunk("protein-column", "Protein Wet basis", "Table 1. Protein Wet basis: Flesh = 0.50; Flower = 2.02"),
+    ]
+
+    def matched(q):
+        return {cid for cid, _ in _header_matches(q, chunks)}
+
+    def strong(q):
+        return {cid for cid, s in _header_matches(q, chunks) if s}
+
+    # Both "Flower" rows match on the word, but neither holds phenolic values:
+    # they still vote in the ranking, without a reserved seat.
+    q = "The pumpkin flower had the highest total phenolic content."
+    assert matched(q) == {"nutrition-row", "minerals-row"}
+    assert strong(q) == set()
+    # Protein of the flower: the nutrition row (has Protein) and the protein
+    # column (has Flower) hold the value; the minerals row does not.
+    assert strong("What is the protein content of the pumpkin flower?") == {"nutrition-row", "protein-column"}
+    # A question naming only the quantity: its column qualifies.
+    assert strong("Which part has the highest protein content?") == {"protein-column"}

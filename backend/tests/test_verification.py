@@ -79,6 +79,48 @@ def test_chunks_never_split_a_sentence():
 # ---------------------------------------------------------------- local NLI
 
 
+# ---------------------------------------------------------------- evidence focus
+
+
+def test_sentences_do_not_split_after_abbreviations():
+    text = ("Total phenolic content (Fig. 1a) differed. The highest amount was 46.81 mg. "
+            "Smith et al. 2020 found less. See No. 5 here.")
+    assert verifier._SENT_SPLIT.split(text) == [
+        "Total phenolic content (Fig. 1a) differed.",
+        "The highest amount was 46.81 mg.",
+        "Smith et al. 2020 found less.",
+        "See No. 5 here.",
+    ]
+
+
+def test_focus_prefers_the_sentence_quoting_the_claims_figure(monkeypatch):
+    import numpy as np
+
+    from app.core import retrieval
+
+    claim = "The flower's total phenolic content was 46.81 mg GAE/g."
+    sents = [
+        "The total phenolic content was found to differ between parts.",  # most similar wording
+        "Each extract was measured three times.",
+        "Samples were stored at 4 C.",
+        "The highest TPC was in the flower (46.81 mg GAE/g).",  # the value
+    ]
+    plain = "The flower's total phenolic content was highest."  # same claim, no figure
+    # Claims map to (1, 0), so a sentence's similarity to either is its number here.
+    sim = {claim: 1.0, plain: 1.0, sents[0]: 0.90, sents[1]: 0.88, sents[2]: 0.10, sents[3]: 0.80}
+
+    def fake_embed(texts, keys=None):
+        return np.array([[sim.get(t, 0.5), (1 - sim.get(t, 0.5) ** 2) ** 0.5] for t in texts])
+
+    monkeypatch.setattr(retrieval, "embed_cached", fake_embed)
+    _, focus, _ = verifier._focus(claim, [_chunk(" ".join(sents))])
+    windows = [w for w, _ in focus["c1"]]
+    assert windows[0] == sents[3]  # 0.80 + bonus beats 0.90 wording
+    # Without the figure in the claim, wording decides: the value sentence isn't judged.
+    _, focus, _ = verifier._focus(plain, [_chunk(" ".join(sents))])
+    assert all(sents[3] not in w for w, _ in focus["c1"])
+
+
 def test_local_nli_sanity():
     pytest.importorskip("torch")
     tf = pytest.importorskip("transformers")

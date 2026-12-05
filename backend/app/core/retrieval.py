@@ -236,15 +236,33 @@ def _header_ranking(query: str, chunks: List[Chunk]) -> List[str]:
     neither semantically nor lexically close to a question. A header that names
     the asked-about quantity is the strongest signal there is.
     """
+    return [cid for cid, _ in _header_matches(query, chunks)]
+
+
+def _header_matches(query: str, chunks: List[Chunk]) -> List[Tuple[str, bool]]:
+    """(chunk id, strong) for each table chunk whose header names a question
+    word, best first. Strong: the chunk's values also cover the rest of the
+    question, i.e. no other question word is left over, or one of them appears
+    in the chunk's text.
+
+    A header can name the thing asked about ("Protein Wet basis") or just the
+    entity ("Flower"). For "the flower had the highest phenolic content", the
+    "Flower" rows of the nutrition and mineral tables match on "flower" but hold
+    no phenolic values; with seats reserved for them, the sentence that does
+    state it never reached the verifier.
+    """
     want = {t for t in _tokenize(query) if len(t) > 2 and t not in _HEADER_STOP}
     scored = []
     for c in chunks:
         if " · " not in c.title:
             continue
-        hits = len(want & set(_tokenize(c.title.split(" · ", 1)[1])))
+        header = set(_tokenize(c.title.split(" · ", 1)[1]))
+        hits = want & header
         if hits:
-            scored.append((hits, c.chunk_id))
-    return [cid for _, cid in sorted(scored, key=lambda s: -s[0])]
+            rest = want - header
+            strong = not rest or bool(rest & set(_tokenize(c.text)))
+            scored.append((len(hits) + strong, c.chunk_id, strong))
+    return [(cid, strong) for _, cid, strong in sorted(scored, key=lambda s: -s[0])]
 
 
 def rrf_fuse(rankings: List[List[str]], k: int = 60) -> List[Tuple[str, float]]:
@@ -377,12 +395,14 @@ class EvidenceStore:
             for i in sorted(up_idx, key=lambda i: scores[i], reverse=True)[:40]
             if scores[i] > 0
         ]
-        headers = _header_ranking(query, [self._chunks[self._order[i]] for i in up_idx])
+        matches = _header_matches(query, [self._chunks[self._order[i]] for i in up_idx])
+        headers = [cid for cid, _ in matches]
         fused = rrf_fuse([dense, sparse, headers], k=settings.RRF_K)
         # A table row/column whose header names the asked-about quantity gets a
         # seat outright: as one RRF vote among three it lost to prose passages
         # that merely mention the word, and the values never reached the draft.
-        lead = headers[: min(2, k)]
+        # Only strong matches do (see _header_matches); the rest still vote.
+        lead = [cid for cid, strong in matches if strong][: min(2, k)]
         rest = [cid for cid, _ in fused if cid not in lead]
         return [self._chunks[cid] for cid in (lead + rest)[:k]]
 
