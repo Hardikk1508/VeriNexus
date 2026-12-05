@@ -1,9 +1,63 @@
-import { useEffect, useRef, useState } from "react";
+import { Fragment, useEffect, useRef, useState } from "react";
 import { onAuthStateChanged, signOut } from "firebase/auth";
 import { getHealth, streamResearch, uploadDocument } from "./api";
 import { auth, authConfigured } from "./firebase";
 import AuthPage from "./AuthPage";
 import Backdrop from "./Backdrop";
+
+/** **bold** and *italic* inside one line, as React elements (never raw HTML). */
+function inlineMarkdown(text) {
+  return text.split(/(\*\*[^*]+\*\*|\*[^*\s][^*]*\*)/g).map((part, i) => {
+    if (part.length > 4 && part.startsWith("**") && part.endsWith("**")) {
+      return <strong key={i}>{part.slice(2, -2)}</strong>;
+    }
+    if (part.length > 2 && part.startsWith("*") && part.endsWith("*")) {
+      return <em key={i}>{part.slice(1, -1)}</em>;
+    }
+    return part;
+  });
+}
+
+/** The answer may use light Markdown (the drafting prompt allows emphasis and
+ *  lists). Render just that; .answer-text's pre-wrap keeps the line breaks. */
+function renderAnswer(text = "") {
+  const lines = text.split("\n");
+  return lines.map((line, i) => {
+    const heading = line.match(/^#{1,6}\s+(.*)$/);
+    const bullet = line.match(/^(\s*)[-*]\s+(.*)$/); // "* item" is a bullet, not italics
+    const body = heading ? (
+      <strong>{inlineMarkdown(heading[1])}</strong>
+    ) : bullet ? (
+      <>{bullet[1]}• {inlineMarkdown(bullet[2])}</>
+    ) : (
+      inlineMarkdown(line)
+    );
+    return (
+      <Fragment key={i}>
+        {body}
+        {i < lines.length - 1 && "\n"}
+      </Fragment>
+    );
+  });
+}
+
+const FLAG_TEXT = [
+  [/^hedged_(\d+)_weak_claims$/, (n) => `${n} weak claim${n === "1" ? "" : "s"} worded cautiously`],
+  [/^dropped_(\d+)_unsupported_claims$/, (n) => `${n} unsupported claim${n === "1" ? "" : "s"} removed`],
+  [/^(\d+)_claims_had_no_retrievable_evidence$/, (n) => `no evidence found for ${n} claim${n === "1" ? "" : "s"}`],
+  [/^conflicting_sources$/, () => "sources disagree"],
+  [/^single_source_answer$/, () => "all evidence from one website"],
+  [/^no_claims_extracted$/, () => "no checkable claims found"],
+];
+
+/** Backend flags are ids like "hedged_1_weak_claims"; show them as words. */
+function flagText(flag) {
+  for (const [pattern, text] of FLAG_TEXT) {
+    const m = flag.match(pattern);
+    if (m) return text(m[1]);
+  }
+  return flag.replace(/_/g, " ");
+}
 
 const BANDS = {
   VERIFIED: { fg: "#16794a", bg: "var(--verified-bg)", grad: "linear-gradient(135deg,#22a35f,#15803d)", glow: "rgba(21,128,61,0.35)" },
@@ -629,11 +683,11 @@ export default function App() {
                 </div>
               </div>
 
-              <div className="answer-text">{result.answer}</div>
+              <div className="answer-text">{renderAnswer(result.answer)}</div>
 
               {result.flags?.length > 0 && (
                 <div className="flags-row">
-                  {result.flags.map((f, i) => <span key={i}>{f}</span>)}
+                  {result.flags.map((f, i) => <span key={i}>{flagText(f)}</span>)}
                 </div>
               )}
 
