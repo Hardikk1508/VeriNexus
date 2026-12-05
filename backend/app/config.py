@@ -52,10 +52,13 @@ class Settings(BaseSettings):
     MONGODB_DB: str = "verinexus"
 
     # ---------------------------------------------------------------- auth
-    # Raw or base64-encoded Firebase service account JSON. Leave blank to
-    # disable auth entirely (every request is treated as anonymous) — this
-    # keeps local dev working without a Firebase project.
-    FIREBASE_SERVICE_ACCOUNT_JSON: str = ""
+    # Firebase project whose sign-in tokens are accepted (public, no secret: see
+    # core/auth.py). Leave blank to disable auth entirely (every request is
+    # treated as anonymous) — this keeps local dev working without Firebase.
+    FIREBASE_PROJECT_ID: str = ""
+    # On a public deploy: refuse requests (503) rather than run without auth
+    # when FIREBASE_PROJECT_ID is missing.
+    AUTH_REQUIRED: bool = False
     CHROMA_DIR: str = "./data/chroma"
     UPLOAD_DIR: str = "./data/uploads"
 

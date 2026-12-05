@@ -22,10 +22,15 @@ services:
         sync: false
       - key: MONGODB_DB
         value: verinexus
-      # Paste the Firebase service account JSON as one line (base64-encode
-      # it if the dashboard's text box mangles the raw JSON's newlines).
-      - key: FIREBASE_SERVICE_ACCOUNT_JSON
-        sync: false
+      # The Firebase project whose sign-in tokens are accepted. Public (the
+      # frontend ships it), not a secret: tokens are checked against Google's
+      # public keys, so no service-account key is needed.
+      - key: FIREBASE_PROJECT_ID
+        value: verinexus-7a842
+      # Refuse requests (503) instead of running without sign-in if the
+      # project ID above is ever missing.
+      - key: AUTH_REQUIRED
+        value: "true"
       # "llm" instead of "local": Render's free tier (512MB RAM) can't reliably
       # hold torch + the DeBERTa NLI model in memory alongside everything else.
       # Switch to "local" if you upgrade to a paid instance type later.

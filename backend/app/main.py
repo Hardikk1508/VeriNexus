@@ -50,12 +50,26 @@ def _warm_up() -> None:
     A thread keeps the port answering health checks while models load."""
     from app.agents import verifier
 
+    # Say at boot whether sign-in is checked, so a misconfigured deploy shows up
+    # in the log straight away rather than on the first request.
+    if fb_auth.error():
+        log.error("auth: %s. Protected routes will answer 503.", fb_auth.error())
+    elif fb_auth.enabled():
+        log.info("auth: verifying Firebase sign-in for project %s", fb_auth.project_id())
+    else:
+        log.warning("auth: FIREBASE_PROJECT_ID not set, every request is anonymous")
+
     def run():
         try:
             verifier.warm_up()
             log.info("models warmed up")
         except Exception:  # noqa: BLE001
             log.exception("model warm-up failed; models will load on first use")
+        if fb_auth.enabled():
+            try:
+                fb_auth.google_certs()  # so the first signed-in request doesn't wait
+            except Exception as exc:  # noqa: BLE001
+                log.warning("auth: could not prefetch Google's signing keys: %s", exc)
 
     threading.Thread(target=run, daemon=True).start()
 
@@ -86,6 +100,7 @@ def health():
         "missing_config": settings.validate(),
     }
 
+        "auth_error": fb_auth.error(),
 
 # ------------------------------------------------------------------ upload
 
