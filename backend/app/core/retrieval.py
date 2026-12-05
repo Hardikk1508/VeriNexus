@@ -25,6 +25,13 @@ _VEC_CACHE: "OrderedDict[str, list]" = OrderedDict()
 _VEC_CACHE_MAX = 5000
 _vec_lock = threading.Lock()
 
+# Texts per model run. 4 instead of 8 cut peak memory embedding a 12-page PDF
+# from 414 to 367 MB, and ran slightly faster.
+_BATCH = 4
+# Held by embed_cached from its cache check through storing the vectors, one
+# batch at a time, so concurrent callers share the work (see embed_cached).
+_embed_lock = threading.Lock()
+
 
 class _OnnxEmbedder:
     """all-MiniLM-L6-v2 via Chroma's bundled ONNX build — same vectors as
@@ -72,6 +79,7 @@ class _OnnxEmbedder:
             sess_options=opts,
             providers=["CPUExecutionProvider"],
         )
+        self._run_lock = threading.Lock()
 
     def encode(self, texts: List[str], **_):
         import numpy as np
@@ -79,14 +87,18 @@ class _OnnxEmbedder:
         # Small batches bound peak activation memory. Output is L2-normalised,
         # matching normalize_embeddings=True.
         out = []
-        for i in range(0, len(texts), 8):
-            enc = self._tok.encode_batch(texts[i : i + 8])
+        for i in range(0, len(texts), _BATCH):
+            enc = self._tok.encode_batch(texts[i : i + _BATCH])
             ids = np.array([e.ids for e in enc], dtype=np.int64)
             mask = np.array([e.attention_mask for e in enc], dtype=np.int64)
-            hidden = self._sess.run(
-                None,
-                {"input_ids": ids, "attention_mask": mask, "token_type_ids": np.zeros_like(ids)},
-            )[0]
+            # One run at a time. Each concurrent run holds its own working
+            # memory, and two at once pushed the server past Render's 512 MB;
+            # with a tenth of a CPU, running them in parallel gains nothing.
+            with self._run_lock:
+                hidden = self._sess.run(
+                    None,
+                    {"input_ids": ids, "attention_mask": mask, "token_type_ids": np.zeros_like(ids)},
+                )[0]
             vec = (hidden * mask[..., None]).sum(1) / np.clip(mask.sum(1, keepdims=True), 1e-9, None)
             out.append(vec / np.maximum(np.linalg.norm(vec, axis=1, keepdims=True), 1e-12))
         if not out:
@@ -117,13 +129,24 @@ def embed_cached(texts: List[str], keys: Optional[List[str]] = None):
     with _vec_lock:
         found = [_VEC_CACHE.get(k) for k in keys]
     todo = [i for i, v in enumerate(found) if v is None]
-    if todo:
-        vecs = embedder().encode([texts[i] for i in todo], normalize_embeddings=True)
-        with _vec_lock:
-            for i, v in zip(todo, vecs):
-                found[i] = _VEC_CACHE[keys[i]] = v.tolist()
-            while len(_VEC_CACHE) > _VEC_CACHE_MAX:
-                _VEC_CACHE.popitem(last=False)
+    for n in range(0, len(todo), _BATCH):
+        with _embed_lock:
+            # Check the cache again: another caller may have embedded these texts
+            # while this one waited. An upload is embedded by a background thread
+            # and by the research run's own ingest, usually at the same time;
+            # this way each chunk is embedded once and the two finish together.
+            with _vec_lock:
+                for i in todo[n : n + _BATCH]:
+                    found[i] = _VEC_CACHE.get(keys[i])
+            part = [i for i in todo[n : n + _BATCH] if found[i] is None]
+            if not part:
+                continue
+            vecs = embedder().encode([texts[i] for i in part], normalize_embeddings=True)
+            with _vec_lock:
+                for i, v in zip(part, vecs):
+                    found[i] = _VEC_CACHE[keys[i]] = v.tolist()
+                while len(_VEC_CACHE) > _VEC_CACHE_MAX:
+                    _VEC_CACHE.popitem(last=False)
     return np.asarray(found, dtype=np.float32)
 
 
@@ -211,21 +234,10 @@ class EvidenceStore:
         if not fresh:
             return 0
 
-        with _vec_lock:
-            cached = {c.chunk_id: _VEC_CACHE.get(c.chunk_id) for c in fresh}
-        todo = [c for c in fresh if cached[c.chunk_id] is None]
-        if todo:
-            vecs = embedder().encode(
-                [c.text for c in todo], normalize_embeddings=True, show_progress_bar=False
-            )
-            with _vec_lock:
-                for c, v in zip(todo, vecs):
-                    cached[c.chunk_id] = _VEC_CACHE[c.chunk_id] = v.tolist()
-                while len(_VEC_CACHE) > _VEC_CACHE_MAX:
-                    _VEC_CACHE.popitem(last=False)
+        vecs = embed_cached([c.text for c in fresh], keys=[c.chunk_id for c in fresh])
         self._col.add(
             ids=[c.chunk_id for c in fresh],
-            embeddings=[cached[c.chunk_id] for c in fresh],
+            embeddings=vecs.tolist(),
             documents=[c.text for c in fresh],
             metadatas=[
                 {

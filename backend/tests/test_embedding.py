@@ -27,7 +27,7 @@ def test_vectors_match_chromas_own_embedding():
         "JWST launched on 25 December 2021.",
         "The telescope orbits the Sun-Earth L2 point, about 1.5 million km from Earth. " * 6,
         "word " * 400,  # longer than 256 tokens: truncated the same way
-    ] * 3  # 12 texts: crosses a batch boundary of 8
+    ] * 3  # 12 texts: spans several batches
     ours = embedder().encode(texts)
     chroma = np.asarray(ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])(texts))
     assert ours.shape == (12, 384) and ours.dtype == np.float32

@@ -527,6 +527,7 @@ export default function App() {
 
     abortRef.current = await streamResearch(query, {
       sessionId,
+      uploads: attachments.length,
       onStage: (name, payload) => {
         setStages((s) => [...s, { name, ...payload, at: Date.now() }]);
         // These stage payloads carry real intermediate pipeline state — render
@@ -538,7 +539,10 @@ export default function App() {
         setResult(r);
         setRunning(false);
       },
-      onError: (message) => {
+      onError: (message, code) => {
+        // The server restarted and no longer has the PDFs: drop the stale chips
+        // so the user re-attaches instead of getting a web-only answer.
+        if (code === "uploads_lost") setAttachments([]);
         setError(
           message
             ? `Research failed: ${message}`

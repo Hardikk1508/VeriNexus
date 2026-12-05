@@ -76,6 +76,9 @@ def _warm_up() -> None:
 
 UPLOAD_DIR = os.path.join(tempfile.gettempdir(), "verinexus_uploads")
 os.makedirs(UPLOAD_DIR, exist_ok=True)
+# session id -> its attached PDFs. They stay attached for every question asked
+# in that session, as the UI shows them. In memory only: a restart forgets
+# them, and the stream endpoint reports that rather than answering without them.
 _SESSION_UPLOADS: Dict[str, List[Dict[str, str]]] = {}
 
 STAGE_LABELS = {
@@ -97,10 +100,10 @@ def health():
         "nli_backend": settings.NLI_BACKEND,
         "audit_persistence": audit.db() is not None,
         "auth_enabled": fb_auth.enabled(),
+        "auth_error": fb_auth.error(),
         "missing_config": settings.validate(),
     }
 
-        "auth_error": fb_auth.error(),
 
 # ------------------------------------------------------------------ upload
 
@@ -155,7 +158,6 @@ def _run_blocking(req: ResearchRequest) -> Dict[str, Any]:
     payload = graph.serialise(final)
     audit.save_run(payload)
     graph.drop_store(sid)
-    _SESSION_UPLOADS.pop(sid, None)
     return payload
 
 
@@ -247,8 +249,13 @@ def _cache_put(key: str, stages: List[Dict[str, Any]], payload: Dict[str, Any]) 
 
 @app.get("/api/research/stream")
 async def research_stream(
-    q: str, session_id: str = "", max_repair_rounds: int = -1, token: str = ""
+    q: str,
+    session_id: str = "",
+    max_repair_rounds: int = -1,
+    token: str = "",
+    uploads: int = 0,
 ):
+    """`uploads` is how many PDFs the page shows as attached to this session."""
     if len(q.strip()) < 8:
         raise HTTPException(400, "Query is too short.")
     # EventSource (browser SSE client) cannot send custom headers, so the ID
@@ -257,6 +264,20 @@ async def research_stream(
 
     sid = session_id or uuid.uuid4().hex
     rounds = None if max_repair_rounds < 0 else max_repair_rounds
+
+    if len(_SESSION_UPLOADS.get(sid, [])) < uploads:
+        # The server restarted since the PDF was attached (a crash, a deploy, or
+        # the free tier sleeping), and uploads live in memory. Say so instead of
+        # answering from the web while the page shows the PDF as attached.
+        # Sent as an SSE event: EventSource can't read an HTTP error's body.
+        async def lost():
+            yield _sse("error", {
+                "code": "uploads_lost",
+                "message": "the server restarted and lost your attached PDF. "
+                "Attach it again, then ask your question.",
+            })
+
+        return StreamingResponse(lost(), media_type="text/event-stream")
 
     async def gen():
         queue: asyncio.Queue = asyncio.Queue()
@@ -273,7 +294,6 @@ async def research_stream(
                     loop.call_soon_threadsafe(queue.put_nowait, ("stage", stage))
                 hit["payload"]["session_id"] = sid
                 loop.call_soon_threadsafe(queue.put_nowait, ("done", hit["payload"]))
-                _SESSION_UPLOADS.pop(sid, None)
                 loop.call_soon_threadsafe(queue.put_nowait, ("__end__", {}))
                 return
 
@@ -301,7 +321,6 @@ async def research_stream(
                 )
             finally:
                 graph.drop_store(sid)
-                _SESSION_UPLOADS.pop(sid, None)
                 loop.call_soon_threadsafe(queue.put_nowait, ("__end__", {}))
 
         loop.run_in_executor(None, worker)

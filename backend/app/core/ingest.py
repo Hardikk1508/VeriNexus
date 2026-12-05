@@ -2,7 +2,10 @@
 
 import hashlib
 import logging
+import os
 import re
+import threading
+from collections import OrderedDict
 from typing import Dict, List, Optional, Tuple
 
 from app.config import settings
@@ -434,8 +437,32 @@ def _page_prose(page, spans: List[Tuple[float, float]]) -> str:
     return "\n".join(keep)
 
 
+# (path, mtime, size, name) -> parsed PDF. Every upload is read twice, by the
+# pre-embed thread started at upload time and by the research run, usually at
+# the same moment; the lock makes the second reader wait for the first's result.
+_PDF_CACHE: "OrderedDict[tuple, Tuple[Source, List[Chunk]]]" = OrderedDict()
+_PDF_CACHE_MAX = 8
+_pdf_lock = threading.Lock()
+
+
 def pdf_to_source(path: str, display_name: str) -> Tuple[Source, List[Chunk]]:
-    """Extract a PDF into a Source plus its chunks. Page numbers preserved in offsets."""
+    """Extract a PDF into a Source plus its chunks. Page numbers preserved in offsets.
+
+    Callers share the returned objects, so they must not modify them."""
+    st = os.stat(path)
+    key = (os.path.abspath(path), st.st_mtime_ns, st.st_size, display_name)
+    with _pdf_lock:
+        hit = _PDF_CACHE.get(key)
+        if hit is None:
+            hit = _PDF_CACHE[key] = _parse_pdf(path, display_name)
+            while len(_PDF_CACHE) > _PDF_CACHE_MAX:
+                _PDF_CACHE.popitem(last=False)
+        else:
+            _PDF_CACHE.move_to_end(key)
+    return hit
+
+
+def _parse_pdf(path: str, display_name: str) -> Tuple[Source, List[Chunk]]:
     import fitz  # PyMuPDF
 
     doc = fitz.open(path)

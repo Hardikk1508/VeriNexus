@@ -36,9 +36,11 @@ export async function listRuns(limit = 25) {
  * Stream a research run. Returns (a Promise of) an abort function.
  * onStage(label, payload) fires per pipeline step; onDone(result) at the end.
  */
-export async function streamResearch(query, { sessionId = "", onStage, onDone, onError }) {
+export async function streamResearch(query, { sessionId = "", uploads = 0, onStage, onDone, onError }) {
   const params = new URLSearchParams({ q: query });
   if (sessionId) params.set("session_id", sessionId);
+  // How many PDFs the page shows attached; the server checks it still has them.
+  if (uploads) params.set("uploads", String(uploads));
   // EventSource can't send custom headers, so the ID token rides along as a
   // query param — the backend accepts it there for this one endpoint.
   if (auth?.currentUser) {
@@ -65,11 +67,11 @@ export async function streamResearch(query, { sessionId = "", onStage, onDone, o
     es.close();
   });
 
-  // Fires both for the backend's own "error" event (which carries a message)
-  // and for a dropped connection (no data) — pass along whichever we got.
+  // Fires both for the backend's own "error" event (which carries a message,
+  // and sometimes a code) and for a dropped connection (no data).
   es.addEventListener("error", (e) => {
-    const message = e.data ? parse(e).message : "";
-    onError?.(message || "");
+    const data = e.data ? parse(e) : {};
+    onError?.(data.message || "", data.code || "");
     es.close();
   });
 
