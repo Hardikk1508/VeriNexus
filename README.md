@@ -15,6 +15,8 @@ The scoring core is specified in [`docs/ALGORITHM.md`](docs/ALGORITHM.md).
 ```
 verinexus/
 ├── render.yaml               # Render Blueprint for the backend
+├── .github/workflows/
+│   └── keep-alive.yml        # pings the backend so the free tier doesn't sleep
 ├── docs/
 │   └── ALGORITHM.md          # CEVS derivation — the formal spec
 ├── backend/
@@ -25,7 +27,7 @@ verinexus/
 │   │   ├── audit.py          # per-step audit trail (MongoDB, optional)
 │   │   ├── main.py           # FastAPI routes incl. SSE streaming, result cache
 │   │   ├── core/
-│   │   │   ├── auth.py       # Firebase ID-token check (optional)
+│   │   │   ├── auth.py       # Firebase ID-token check against Google's keys (optional)
 │   │   │   ├── ingest.py     # PDF text + tables, chunking, Tavily web search
 │   │   │   ├── llm.py        # Groq client, retry/backoff, model fallback, JSON parsing
 │   │   │   ├── retrieval.py  # dense + BM25 + Reciprocal Rank Fusion
@@ -37,7 +39,10 @@ verinexus/
 │   │       └── responder.py  # draft, decompose, finalise
 │   ├── tests/
 │   │   ├── test_scoring.py       # CEVS maths
-│   │   └── test_verification.py  # NLI guards, chunking, meta-claim filter
+│   │   ├── test_verification.py  # NLI guards, chunking, meta-claim filter
+│   │   ├── test_auth.py          # sign-in token checks
+│   │   ├── test_uploads.py       # PDFs parsed/embedded once, kept per session
+│   │   └── test_embedding.py     # embedder vectors, web-search filtering
 │   ├── scripts/
 │   │   ├── smoke_test.py     # end-to-end check against a running server
 │   │   └── eval_fever.py     # checker accuracy on FEVER (see Evaluation)
@@ -93,10 +98,19 @@ Everything else is optional, and the server runs without it:
 |---|---|---|
 | `TAVILY_API_KEY` | web evidence | research runs on uploaded documents only |
 | `MONGODB_URI` | persistent audit trail, `/api/runs` | runs are not stored |
-| `FIREBASE_SERVICE_ACCOUNT_JSON` | sign-in required on every route except `/api/health` | every request is treated as anonymous |
+| `FIREBASE_PROJECT_ID` | sign-in required on every route except `/api/health` | every request is treated as anonymous (unless `AUTH_REQUIRED=true`, see below) |
 | `NLI_BACKEND=local` | in-process DeBERTa checker instead of Groq | Groq judges entailment (`llm`, the default) |
 
-`/api/health` reports which of these are set. `NLI_BACKEND=local` also needs
+Sign-in tokens are checked against Google's public signing keys and the project
+ID, following Firebase's guide for verifying ID tokens. The project ID is public,
+so the server holds no Firebase secret.
+
+Auth never fails open. With `AUTH_REQUIRED=true` and no `FIREBASE_PROJECT_ID`,
+every route except `/api/health` answers 503, and the log says why. Set it on any
+public deploy.
+
+`/api/health` reports which of these are set, and `auth_error` explains a
+misconfiguration. `NLI_BACKEND=local` also needs
 `pip install -r requirements-local-nli.txt` (torch + transformers, about 500 MB).
 
 Finished runs are cached in `data/result_cache/`, keyed by the question and the
@@ -128,7 +142,7 @@ Sign-in is off unless you configure Firebase. To turn it on, copy
 `frontend/.env.example` to `frontend/.env` and fill in the `VITE_FIREBASE_*` values
 from Firebase Console → Project Settings → General → Your apps. These are public
 web-app values. The real check is the backend verifying each ID token, so set
-`FIREBASE_SERVICE_ACCOUNT_JSON` in `backend/.env` for the same project.
+`FIREBASE_PROJECT_ID` in `backend/.env` to the same project ID.
 
 ### Recommended VS Code extensions
 
@@ -145,14 +159,22 @@ Before wiring anything new, confirm the core works:
 
 ```bash
 cd backend
-pytest                       # 54 tests
+pytest                       # 77 tests
 ```
 
-`test_scoring.py` (44 tests) checks that `config.py` and `scoring.py` agree.
+`test_scoring.py` (48 tests) checks that `config.py` and `scoring.py` agree.
 `test_verification.py` (10 tests) covers the NLI guards, sentence-preserving
-chunking and the meta-claim filter. None of them need API keys or network.
-`test_local_nli_sanity` runs the DeBERTa checker only when torch, transformers and
-the model are already installed and cached locally. Otherwise it is skipped.
+chunking and the meta-claim filter. `test_auth.py` (12 tests) signs tokens with a
+throwaway key in place of Google's and checks that valid ones pass and forged,
+expired or other-project ones don't. `test_uploads.py` (5 tests) checks that an
+upload embedded by two callers at once is embedded once, and that a session keeps
+its PDFs across questions and reports them lost after a restart. None of them
+need API keys or network.
+
+Two tests run only when what they need is already on your machine, and are
+skipped otherwise. `test_local_nli_sanity` needs torch, transformers and the
+DeBERTa model. `test_embedding.py` needs the MiniLM model in Chroma's cache, which
+any earlier run puts there.
 
 With the server running:
 
@@ -162,7 +184,7 @@ python scripts/smoke_test.py
 
 This checks `/api/health`, then streams a full research run and prints each
 pipeline stage as it completes. It sends no auth token, so run it against a
-server with `FIREBASE_SERVICE_ACCOUNT_JSON` unset.
+server with `FIREBASE_PROJECT_ID` unset.
 
 ---
 
@@ -255,11 +277,18 @@ DeBERTa's main error is labelling NOT ENOUGH INFO claims as REFUTES (282 of 667)
 
 **Backend on Render.** `render.yaml` is a Blueprint for a free-tier web service
 rooted at `backend/`. In the Render dashboard, set the secrets it marks
-`sync: false`: `GROQ_API_KEY`, `TAVILY_API_KEY`, `MONGODB_URI` and
-`FIREBASE_SERVICE_ACCOUNT_JSON`. Paste the service-account JSON as one line, or
-base64-encode it. The Blueprint keeps `NLI_BACKEND=llm`, because torch does not fit
-in the free tier's 512 MB. It also uses lighter settings (3 sub-questions, 3
-results per query, no repair round) to suit the shared CPU.
+`sync: false`: `GROQ_API_KEY`, `TAVILY_API_KEY` and `MONGODB_URI`. The Blueprint
+sets `FIREBASE_PROJECT_ID` and `AUTH_REQUIRED=true`. After deploying, check that
+`/api/health` shows `"auth_enabled": true`. The Blueprint keeps `NLI_BACKEND=llm`,
+because torch does not fit in the free tier's 512 MB. It also uses lighter
+settings (3 sub-questions, 3 results per query, 4 chunks per page, no repair
+round) to suit the shared CPU.
+
+The free tier stops the backend after 15 minutes without traffic, and the next
+visitor waits about a minute for it to wake. `.github/workflows/keep-alive.yml`
+pings `/api/health` every 10 minutes to prevent that. One always-on free service
+uses about 744 of a workspace's 750 free hours a month, so delete the workflow
+if you add other free services, or once the backend is on a paid instance.
 
 **Frontend on Vercel.** Set the project root to `frontend/`. Set `VITE_API_BASE` to
 the Render URL, and set the `VITE_FIREBASE_*` values. The frontend's domain must be

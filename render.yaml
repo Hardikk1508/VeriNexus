@@ -47,6 +47,10 @@ services:
         value: "3"
       - key: DRAFT_CONTEXT_CHUNKS
         value: "8"
+      # 4 instead of 6 page chunks kept per web result: a third less embedding
+      # in "Gathering sources", which is CPU-bound on the free tier.
+      - key: WEB_CHUNKS_PER_PAGE
+        value: "4"
       # 0 = no re-research round: roughly halves time and Groq tokens per run.
       - key: MAX_REPAIR_ROUNDS
         value: "0"
