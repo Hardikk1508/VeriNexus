@@ -26,6 +26,7 @@ from fastapi.responses import StreamingResponse
 from app import audit, graph
 from app.config import settings
 from app.core import auth as fb_auth
+from app.core import memory
 from app.core.auth import require_user
 from app.schemas import ResearchRequest
 
@@ -33,6 +34,7 @@ logging.basicConfig(
     level=logging.INFO, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s"
 )
 log = logging.getLogger("verinexus.api")
+memory.limit_malloc_arenas()
 
 app = FastAPI(title="VeriNexus", version="0.1.0")
 app.add_middleware(
@@ -102,7 +104,16 @@ def health():
         "auth_enabled": fb_auth.enabled(),
         "auth_error": fb_auth.error(),
         "missing_config": settings.validate(),
+        "embedder": _embedder_kind(),
+        "memory_mb": memory.usage_mb(),
     }
+
+
+def _embedder_kind():
+    """"int8" or "full" once the embedding model has loaded, else None."""
+    from app.core import retrieval
+
+    return getattr(retrieval._model, "kind", None)
 
 
 # ------------------------------------------------------------------ upload
@@ -141,6 +152,8 @@ def _pre_embed(path: str, name: str) -> None:
         embed_cached([c.text for c in chunks], keys=[c.chunk_id for c in chunks])
     except Exception:  # noqa: BLE001
         log.exception("pre-embedding %s failed; it will be embedded at research time", name)
+    finally:
+        memory.release()
 
 
 # ------------------------------------------------------------------ research
@@ -158,6 +171,7 @@ def _run_blocking(req: ResearchRequest) -> Dict[str, Any]:
     payload = graph.serialise(final)
     audit.save_run(payload)
     graph.drop_store(sid)
+    memory.release()
     return payload
 
 
@@ -321,6 +335,7 @@ async def research_stream(
                 )
             finally:
                 graph.drop_store(sid)
+                memory.release()
                 loop.call_soon_threadsafe(queue.put_nowait, ("__end__", {}))
 
         loop.run_in_executor(None, worker)

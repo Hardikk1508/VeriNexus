@@ -159,7 +159,7 @@ Before wiring anything new, confirm the core works:
 
 ```bash
 cd backend
-pytest                       # 77 tests
+pytest                       # 78 tests
 ```
 
 `test_scoring.py` (48 tests) checks that `config.py` and `scoring.py` agree.

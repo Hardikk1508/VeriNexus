@@ -64,6 +64,9 @@ class Settings(BaseSettings):
 
     # ---------------------------------------------------------------- models
     EMBED_MODEL: str = "all-MiniLM-L6-v2"
+    # 8-bit weights: a third of the memory and 2.5x faster on CPU, vectors within
+    # ~1% of full precision. false = full precision (more memory, slower).
+    EMBED_QUANTIZED: bool = True
     # "local" runs a DeBERTa NLI head in-process; "llm" asks Groq to judge instead.
     NLI_BACKEND: str = "llm"
     LOCAL_NLI_MODEL: str = "MoritzLaurer/DeBERTa-v3-base-mnli"

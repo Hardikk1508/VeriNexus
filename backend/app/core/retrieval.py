@@ -33,36 +33,100 @@ _BATCH = 4
 _embed_lock = threading.Lock()
 
 
-class _OnnxEmbedder:
-    """all-MiniLM-L6-v2 via Chroma's bundled ONNX build — same vectors as
-    sentence-transformers, without importing torch. torch alone pushed the
-    process past Render's 512MB free-tier limit, which killed the server
-    mid-"research" and surfaced in the UI as a bare "Stream failed".
+# all-MiniLM-L6-v2 with 8-bit weights, from sentence-transformers' own ONNX
+# exports, pinned to one revision and checked by hash. Its tokenizer gives the
+# same token ids as the full-precision model's.
+_INT8_URL = (
+    "https://huggingface.co/sentence-transformers/all-MiniLM-L6-v2/resolve/"
+    "1110a243fdf4706b3f48f1d95db1a4f5529b4d41/"
+)
+_INT8_FILES = {
+    "onnx/model_quint8_avx2.onnx": "b941bf19f1f1283680f449fa6a7336bb5600bdcd5f84d10ddc5cd72218a0fd21",
+    "tokenizer.json": "be50c3628f2bf5bb5e3a7f17b1f74611b2561a3a27eeab05e5aa30f411572037",
+}
+INT8_DIR = os.path.expanduser("~/.cache/verinexus/all-MiniLM-L6-v2-int8")
 
-    Chroma downloads the model; we run it ourselves, with two changes that cut
-    CPU 4-8x on the same vectors (Render's free tier has 0.1 of a CPU):
+
+def _sha256(path: str) -> str:
+    import hashlib
+
+    h = hashlib.sha256()
+    with open(path, "rb") as fh:
+        for block in iter(lambda: fh.read(1 << 20), b""):
+            h.update(block)
+    return h.hexdigest()
+
+
+def _fetch_int8_model() -> str:
+    """Download the 8-bit model (23 MB) unless already on disk; return its folder.
+    Render starts every deploy on an empty disk."""
+    import requests
+
+    os.makedirs(INT8_DIR, exist_ok=True)
+    for name, sha in _INT8_FILES.items():
+        dest = os.path.join(INT8_DIR, os.path.basename(name))
+        if os.path.exists(dest) and _sha256(dest) == sha:
+            continue
+        tmp = dest + ".part"
+        with requests.get(_INT8_URL + name, stream=True, timeout=60) as r:
+            r.raise_for_status()
+            with open(tmp, "wb") as fh:
+                for block in r.iter_content(1 << 20):
+                    fh.write(block)
+        if _sha256(tmp) != sha:
+            os.remove(tmp)
+            raise RuntimeError(f"{name} failed its checksum")
+        os.replace(tmp, dest)
+    return INT8_DIR
+
+
+def _fetch_full_model() -> str:
+    """Chroma's full-precision build (~80 MB download); return its folder."""
+    from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
+
+    fn = ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])
+    # The download step is private; the public call also works but briefly
+    # loads a second copy of the model.
+    if hasattr(fn, "_download_model_if_not_exists"):
+        fn._download_model_if_not_exists()
+    else:
+        fn(["warm up"])
+    return os.path.join(fn.DOWNLOAD_PATH, fn.EXTRACTED_FOLDER_NAME)
+
+
+class _OnnxEmbedder:
+    """all-MiniLM-L6-v2 run directly on ONNX Runtime, without importing torch.
+    torch alone pushed the process past Render's 512MB free-tier limit.
+
+    By default the model has 8-bit weights: loading it takes 59 MB instead of
+    161 MB, and it embeds 2.5x faster. Its vectors are within ~1% (cosine) of
+    full precision; on a 12-page PDF every test question still found the same
+    best passage. If it can't be downloaded, the full-precision model is used.
+
+    Two more changes cut CPU 4-8x (Render's free tier has 0.1 of a CPU):
     - One ONNX thread, no spin-waiting. By default ONNX starts a thread per
       visible core and spins them between runs, burning a small CPU quota.
     - Pad each batch to its longest text. Chroma pads every text to 256 tokens,
       so a 20-token evidence sentence cost as much as a full page chunk.
-    Masked mean pooling ignores padding, so vectors match Chroma's to ~1e-7.
+    Masked mean pooling ignores padding; with full precision the vectors match
+    Chroma's own to ~1e-7.
     """
 
-    def __init__(self):
+    def __init__(self, quantized: bool = True):
         import onnxruntime as ort
-        from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2
         from tokenizers import Tokenizer
 
-        fn = ONNXMiniLM_L6_V2(preferred_providers=["CPUExecutionProvider"])
-        # Render starts every deploy on an empty disk, so fetch the model (~80 MB)
-        # if it's missing. This runs inside embedder()'s lock, so concurrent first
-        # callers wait for one download instead of racing. The download step is
-        # private; the public call also works but briefly loads a second model.
-        if hasattr(fn, "_download_model_if_not_exists"):
-            fn._download_model_if_not_exists()
-        else:
-            fn(["warm up"])
-        folder = os.path.join(fn.DOWNLOAD_PATH, fn.EXTRACTED_FOLDER_NAME)
+        # Runs inside embedder()'s lock, so concurrent first callers wait for
+        # one download instead of racing.
+        self.kind = "full"
+        folder, model = None, "model.onnx"
+        if quantized:
+            try:
+                folder, model, self.kind = _fetch_int8_model(), "model_quint8_avx2.onnx", "int8"
+            except Exception as exc:  # noqa: BLE001
+                log.warning("8-bit embedding model unavailable (%s); using full precision", exc)
+        if folder is None:
+            folder = _fetch_full_model()
 
         self._tok = Tokenizer.from_file(os.path.join(folder, "tokenizer.json"))
         self._tok.enable_truncation(max_length=256)  # as sentence-transformers
@@ -75,7 +139,7 @@ class _OnnxEmbedder:
         opts.graph_optimization_level = ort.GraphOptimizationLevel.ORT_ENABLE_ALL
         opts.log_severity_level = 3
         self._sess = ort.InferenceSession(
-            os.path.join(folder, "model.onnx"),
+            os.path.join(folder, model),
             sess_options=opts,
             providers=["CPUExecutionProvider"],
         )
@@ -107,13 +171,14 @@ class _OnnxEmbedder:
 
 
 def embedder():
-    """Lazy singleton — the model is ~90 MB and must not load per request."""
+    """Lazy singleton: the model must not load per request."""
     global _model
     if _model is None:
         with _model_lock:
             if _model is None:
                 log.info("loading embedding model %s (onnx)", settings.EMBED_MODEL)
-                _model = _OnnxEmbedder()
+                _model = _OnnxEmbedder(quantized=settings.EMBED_QUANTIZED)
+                log.info("embedding model loaded (%s)", _model.kind)
     return _model
 
 
